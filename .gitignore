@@ -2,3 +2,5 @@
 *.iml
 local.properties
 Thumbs.db
+
+/dist/
