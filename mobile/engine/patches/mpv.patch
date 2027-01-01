@@ -1,0 +1,251 @@
+diff --git a/audio/aframe.c b/audio/aframe.c
+index 3fd6afc..f04822f 100644
+--- a/audio/aframe.c
++++ b/audio/aframe.c
+@@ -145,6 +145,13 @@ struct mp_aframe *mp_aframe_from_avframe(struct AVFrame *av_frame)
+     frame->format = format;
+     frame->chmap = converted_map;
+ 
++    // Filters compare layouts, so the data must say the same as chmap does.
++    if (mp_chmap_is_unknown(&converted_map)) {
++        int num = av_frame->ch_layout.nb_channels;
++        av_channel_layout_uninit(&frame->av_frame->ch_layout);
++        frame->av_frame->ch_layout.nb_channels = num; // AV_CHANNEL_ORDER_UNSPEC
++    }
++
+     if (av_frame->opaque_ref) {
+         struct avframe_opaque *op = (void *)av_frame->opaque_ref->data;
+         frame->speed = op->speed;
+diff --git a/audio/chmap_avchannel.c b/audio/chmap_avchannel.c
+index e5135b0..6e0b7f2 100644
+--- a/audio/chmap_avchannel.c
++++ b/audio/chmap_avchannel.c
+@@ -45,12 +45,16 @@ bool mp_chmap_from_av_layout(struct mp_chmap *dst, const AVChannelLayout *src)
+             else if (id == AV_CHAN_UNUSED)
+                 map.speaker[n] = MP_SPEAKER_ID_NA;
+             else
+-                return false;
++                goto unknown;
+         }
+         if (!mp_chmap_is_valid(&map))
+-            return false;
++            goto unknown;
+         *dst = map;
+         return true;
++    unknown:
++        // Cinema MXF: duplicate or unlabelled channels. Keep them by number.
++        mp_chmap_set_unknown(dst, src->nb_channels);
++        return true;
+     }
+     default:
+         return false;
+diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
+index a1834e2..ca59257 100644
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -221,6 +221,7 @@ typedef struct lavc_ctx {
+ 
+     bool intra_only;
+     int framedrop_flags;
++    int intra_drops; // packets dropped in a row
+     int extra_hw_frames_hint; // VDCTRL_SET_EXTRA_HW_FRAMES
+ 
+     bool hw_probing;
+@@ -1248,11 +1249,22 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
+     if (avctx->skip_frame == AVDISCARD_ALL)
+         return 0;
+ 
++    // Every frame of an intra-only codec counts as a reference, so the decoder
++    // itself never skips one when we are late. Leave out up to 3 in a row here,
++    // so that something keeps moving however slow decoding is.
++    if (ctx->framedrop_flags == 1 && ctx->intra_only && !ctx->use_hwdec && pkt &&
++        ctx->intra_drops < 3)
++    {
++        ctx->intra_drops++;
++        return 0;
++    }
++
+     mp_set_av_packet(ctx->avpkt, pkt, &ctx->codec_timebase);
+ 
+     int ret = avcodec_send_packet(avctx, pkt ? ctx->avpkt : NULL);
+     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+         return ret;
++    ctx->intra_drops = 0;
+ 
+     if (ctx->hw_probing && ctx->num_sent_packets < 32 &&
+         ctx->hwdec_opts->software_fallback <= 32)
+diff --git a/video/filter/vf_format.c b/video/filter/vf_format.c
+index 3eebe7b..7708ef1 100644
+--- a/video/filter/vf_format.c
++++ b/video/filter/vf_format.c
+@@ -74,6 +74,8 @@ static void set_params(struct vf_format_opts *p, struct mp_image_params *out,
+ {
+     if (p->colormatrix)
+         out->repr.sys = p->colormatrix;
++    if (p->colormatrix == PL_COLOR_SYSTEM_RGB)
++        out->raw_xyz = true;
+     if (p->colorlevels)
+         out->repr.levels = p->colorlevels;
+     if (p->primaries)
+diff --git a/video/mp_image.c b/video/mp_image.c
+index a90c127..a0bd32e 100644
+--- a/video/mp_image.c
++++ b/video/mp_image.c
+@@ -569,6 +569,7 @@ void mp_image_copy_attributes(struct mp_image *dst, struct mp_image *src)
+     dst->params.transfer_orig = src->params.transfer_orig;
+     dst->params.sys_orig = src->params.sys_orig;
+     dst->params.no_dovi = src->params.no_dovi;
++    dst->params.raw_xyz = src->params.raw_xyz;
+     dst->params.no_enhancement_layer = src->params.no_enhancement_layer;
+ 
+     // ensure colorspace consistency
+@@ -989,6 +990,10 @@ static enum pl_color_levels infer_levels(enum mp_imgfmt imgfmt)
+ void mp_image_params_guess_csp(struct mp_image_params *params)
+ {
+     enum pl_color_system forced_csp = mp_image_params_get_forced_csp(params);
++    // --vf=format:colormatrix=rgb on XYZ hands the stored values to user shaders.
++    // Needed for PQ-coded cinema pictures, which are not ST 428-1.
++    if (forced_csp == PL_COLOR_SYSTEM_XYZ && params->raw_xyz)
++        forced_csp = PL_COLOR_SYSTEM_RGB;
+     if (forced_csp == PL_COLOR_SYSTEM_UNKNOWN) { // YUV/other
+         if (params->repr.sys != PL_COLOR_SYSTEM_BT_601 &&
+             params->repr.sys != PL_COLOR_SYSTEM_BT_709 &&
+diff --git a/video/mp_image.h b/video/mp_image.h
+index f5c1562..4f4c4b4 100644
+--- a/video/mp_image.h
++++ b/video/mp_image.h
+@@ -65,6 +65,7 @@ struct mp_image_params {
+     struct mp_rect crop;        // crop applied on image
+     // Flags for f_enhancement_pair.c to not inherit flags from EL.
+     bool no_dovi;
++    bool raw_xyz; // treat XYZ as RGB, without any conversion
+     bool no_enhancement_layer;
+ };
+ 
+diff --git a/video/out/gpu_next/video.c b/video/out/gpu_next/video.c
+index d7558b9..be22d5b 100644
+--- a/video/out/gpu_next/video.c
++++ b/video/out/gpu_next/video.c
+@@ -20,6 +20,7 @@
+ #include <sys/stat.h>
+ #include <time.h>
+ 
++#include <libavutil/dovi_meta.h>
+ #include <libplacebo/colorspace.h>
+ #include <libplacebo/options.h>
+ #include <libplacebo/renderer.h>
+@@ -208,6 +209,7 @@ struct gl_next_opts {
+     int target_hint_mode;
+     bool target_hint_strict;
+     char **raw_opts;
++    bool dovi_trim;
+ };
+ 
+ const struct m_opt_choice_alternatives lut_types[] = {
+@@ -284,6 +286,7 @@ const struct m_sub_options gl_next_conf = {
+         {"target-colorspace-hint-strict", OPT_BOOL(target_hint_strict)},
+         // No `target-lut-type` because we don't support non-RGB targets
+         {"libplacebo-opts", OPT_KEYVALUELIST(raw_opts)},
++        {"dovi-trim", OPT_BOOL(dovi_trim)},
+         {0},
+     },
+     .defaults = &(struct gl_next_opts) {
+@@ -1242,6 +1245,47 @@ static void update_options(struct mppl_video *p)
+         pl_options_set_str(pars, kv[0], kv[1]);
+ }
+ 
++static float trim_clamp(double v)
++{
++    return MPCLAMP(v, -50, 50) / 100.0;
++}
++
++// Apply the frame's Dolby Vision trim (level 8, or 2) on top of the picture
++// controls. Same formula as the BOOB Player desktop presets: an approximation
++// of Dolby's trim, but taken from every frame.
++static void apply_dovi_trim(struct mppl_video *p, const struct mp_image *mpi)
++{
++    const AVDOVIMetadata *meta = NULL;
++    for (int i = 0; mpi && i < mpi->num_ff_side_data; i++) {
++        if (mpi->ff_side_data[i].type == AV_FRAME_DATA_DOVI_METADATA)
++            meta = (const AVDOVIMetadata *)mpi->ff_side_data[i].buf->data;
++    }
++    if (!meta)
++        return;
++
++    int slope, offset, power, sat;
++    const AVDOVIDmData *dm = av_dovi_find_level(meta, 8);
++    if (dm) {
++        slope = dm->l8.trim_slope;
++        offset = dm->l8.trim_offset;
++        power = dm->l8.trim_power;
++        sat = dm->l8.trim_saturation_gain;
++    } else if ((dm = av_dovi_find_level(meta, 2))) {
++        slope = dm->l2.trim_slope;
++        offset = dm->l2.trim_offset;
++        power = dm->l2.trim_power;
++        sat = dm->l2.trim_saturation_gain;
++    } else {
++        return;
++    }
++
++    struct pl_color_adjustment *adj = &p->pars->color_adjustment;
++    adj->brightness += trim_clamp((offset - 2048) / 4096.0 * 100);
++    adj->contrast += trim_clamp((power - 2048) / 512.0 * 40);
++    adj->saturation += trim_clamp((sat - 2048) / 20.48);
++    adj->gamma *= exp(log(8.0) * trim_clamp((slope - 2048) / 4096.0 * 50));
++}
++
+ static void apply_target_contrast(struct mppl_video *p, struct pl_color_space *color,
+                                   float min_luma)
+ {
+@@ -1704,6 +1748,10 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
+ {
+     p->fb_depth = fb_depth;
+     pl_options pars = p->pars;
++    if (p->next_opts->dovi_trim) {
++        update_options(p); // start from the plain picture controls every time
++        apply_dovi_trim(p, frame->current);
++    }
+     pl_gpu gpu = p->gpu;
+     const struct gl_video_opts *opts = p->opts_cache->opts;
+     struct frame_params fpar = get_frame_params(p, frame);
+@@ -2008,6 +2056,8 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
+     // the resulting mix is the correct frame for this PTS
+     struct pl_frame image = *(struct pl_frame *) mix.frames[0];
+     struct mp_image *mpi = image.user_data;
++    if (p->next_opts->dovi_trim)
++        apply_dovi_trim(p, mpi);
+ 
+     // Clear reference luminance before taking a screenshot, we want screenshot
+     // to be independent of the system reference luminance.
+@@ -2090,14 +2140,8 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
+     };
+ 
+     const struct gl_video_opts *opts = p->opts_cache->opts;
+-    if (args->scaled) {
+-        // Apply target LUT, ICC profile and CSP override only in window mode
+-        apply_target_options(p, &target, 0, false, 0, NULL);
+-    } else if (args->native_csp) {
+-        target.color = image.color;
+-    } else {
+-        target.color = pl_color_space_srgb;
+-    }
++    // Not only in window mode: a screenshot at the video's size must have the colours that are on screen
++    apply_target_options(p, &target, 0, false, 0, NULL);
+ 
+     // sRGB reference display is pure 2.2 power function, see IEC 61966-2-1-1999.
+     // Round-trip back to sRGB if the source is also sRGB. In other cases, we
+diff --git a/audio/out/ao_audiotrack.c b/audio/out/ao_audiotrack.c
+--- a/audio/out/ao_audiotrack.c
++++ b/audio/out/ao_audiotrack.c
+@@ -673,7 +673,9 @@ static int init(struct ao *ao)
+         p->format = AudioFormat.ENCODING_PCM_16BIT;
+     }
+ 
+-    if (AudioTrack.getNativeOutputSampleRate) {
++    // IEC 61937 needs its own transport rate (192 kHz for E-AC-3, DTS-HD and TrueHD).
++    // The native PCM rate must not cap it, or mpv rejects the pass-through format.
++    if (AudioTrack.getNativeOutputSampleRate && !af_fmt_is_spdif(ao->format)) {
+         jint samplerate = MP_JNI_CALL_STATIC_INT(
+             AudioTrack.clazz,
+             AudioTrack.getNativeOutputSampleRate,

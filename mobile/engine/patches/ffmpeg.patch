@@ -1,0 +1,947 @@
+diff --git a/configure b/configure
+index f5e1fbb..77c9161 100755
+--- a/configure
++++ b/configure
+@@ -3631,7 +3631,7 @@ hevc_cuvid_decoder_deps="cuvid"
+ hevc_cuvid_decoder_select="hevc_mp4toannexb_bsf"
+ hevc_d3d12va_encoder_select="cbs_h265 d3d12va_encode"
+ hevc_mediacodec_decoder_deps="mediacodec"
+-hevc_mediacodec_decoder_select="hevc_mp4toannexb_bsf hevc_parser"
++hevc_mediacodec_decoder_select="dovi_rpudec hevc_mp4toannexb_bsf hevc_parser"
+ hevc_mediacodec_encoder_deps="mediacodec"
+ hevc_mediacodec_encoder_select="extract_extradata_bsf hevc_metadata"
+ hevc_mf_encoder_deps="mediafoundation"
+diff --git a/libavcodec/jpeg2000dec.c b/libavcodec/jpeg2000dec.c
+index 7acb117..4f16ef7 100644
+--- a/libavcodec/jpeg2000dec.c
++++ b/libavcodec/jpeg2000dec.c
+@@ -45,6 +45,8 @@
+ #include "jpeg2000dsp.h"
+ #include "profiles.h"
+ #include "jpeg2000dec.h"
++#include "jpeg2000t1fast.h"
++#include "libavutil/thread.h"
+ #include "jpeg2000htdec.h"
+ 
+ #define JP2_SIG_TYPE    0x6A502020
+@@ -2016,7 +2018,8 @@ static void decode_clnpass(const Jpeg2000DecoderContext *s, Jpeg2000T1Context *t
+ 
+ static int decode_cblk(const Jpeg2000DecoderContext *s, Jpeg2000CodingStyle *codsty,
+                        Jpeg2000T1Context *t1, Jpeg2000Cblk *cblk,
+-                       int width, int height, int bandpos, uint8_t roi_shift, const int M_b)
++                       int width, int height, int bandpos, uint8_t roi_shift, const int M_b,
++                       int max_passes)
+ {
+     int passno = cblk->npasses, pass_t = 2, bpno = cblk->nonzerobits - 1 + 31 - M_b - 1 - roi_shift;
+     int pass_cnt = 0;
+@@ -2039,7 +2042,17 @@ static int decode_cblk(const Jpeg2000DecoderContext *s, Jpeg2000CodingStyle *cod
+     cblk->data[cblk->length+1] = 0xff;
+     ff_mqc_initdec(&t1->mqc, cblk->data, 0, 1);
+ 
+-    while (passno--) {
++    if (!codsty->cblk_style && bpno <= 29) {
++        int n = FFMAX(FFMIN(passno, max_passes), 0);
++        if (n && bpno - (n + 1) / 3 < -1) {
++            av_log(s->avctx, AV_LOG_ERROR, "too many coding passes (%d)\n", n);
++            return AVERROR_INVALIDDATA;
++        }
++        t1f_decode(t1, width, height, bpno, bandpos, n);
++        passno = n < passno ? 0 : -1; // as the loop below leaves it
++    } else while (passno--) {
++        if (pass_cnt >= max_passes)
++            break;
+         if (bpno < -1 || bpno > 29) {
+             av_log(s->avctx, AV_LOG_ERROR, "bpno (%d) became invalid\n", bpno);
+             return AVERROR_INVALIDDATA;
+@@ -2084,7 +2097,8 @@ static int decode_cblk(const Jpeg2000DecoderContext *s, Jpeg2000CodingStyle *cod
+         pass_cnt ++;
+     }
+ 
+-    if (cblk->data + cblk->length - 2 > t1->mqc.bp) {
++    /* stopping early leaves data behind on purpose */
++    if (passno < 0 && cblk->data + cblk->length - 2 > t1->mqc.bp) {
+         av_log(s->avctx, AV_LOG_WARNING, "End mismatch %td\n",
+                cblk->data + cblk->length - 2 - t1->mqc.bp);
+     }
+@@ -2094,7 +2108,7 @@ static int decode_cblk(const Jpeg2000DecoderContext *s, Jpeg2000CodingStyle *cod
+     }
+ 
+     /* Reconstruct the sample values */
+-    for (int y = 0; y < height; y++) {
++    for (int y = 0; roi_shift && y < height; y++) {
+         for (int x = 0; x < width; x++) {
+             int32_t sign, n, val;
+             const uint32_t mask  = (int64_t)UINT32_MAX >> (M_b + 1); // bit mask for ROI detection
+@@ -2294,7 +2308,9 @@ static inline int tile_codeblocks(const Jpeg2000DecoderContext *s, Jpeg2000Tile
+                             ret = decode_cblk(s, codsty, &t1, cblk,
+                                               cblk->coord[0][1] - cblk->coord[0][0],
+                                               cblk->coord[1][1] - cblk->coord[1][0],
+-                                              bandpos, comp->roi_shift, M_b);
++                                              bandpos, comp->roi_shift, M_b,
++                                              cblk->npasses - (reslevelno && reslevelno == codsty->nreslevels2decode - 1 ?
++                                                               s->skip_passes : 0));
+ 
+                         if (ret)
+                             coded = 1;
+@@ -2392,6 +2408,39 @@ WRITE_FRAME(16, uint16_t)
+ 
+ #undef WRITE_FRAME
+ 
++/* The digital cinema case: one tile, three float components, 16-bit packed pixels. */
++static int packed_rgb48(const Jpeg2000DecoderContext *s, const Jpeg2000Tile *tile, const AVFrame *picture)
++{
++    if ((picture->format != AV_PIX_FMT_XYZ12 && picture->format != AV_PIX_FMT_RGB48) ||
++        s->ncomponents != 3 || s->numXtiles * s->numYtiles != 1 ||
++        s->image_offset_x || s->image_offset_y || s->precision <= 8)
++        return 0;
++    for (int i = 0; i < 3; i++)
++        if (tile->codsty[i].transform != FF_DWT97 || s->cbps[i] != s->cbps[0] || s->cbps[i] > 16 ||
++            s->cdx[i] != 1 || s->cdy[i] != 1 || (s->cdef[i] && s->cdef[i] != i + 1))
++            return 0;
++    return 1;
++}
++
++static void write_rgb48(const Jpeg2000DecoderContext *s, const Jpeg2000Tile *tile, AVFrame *picture)
++{
++    const Jpeg2000Component *c = tile->comp;
++    const int w = c->coord[0][1] - c->coord[0][0], h = c->coord[1][1] - c->coord[1][0];
++    const int shift = 16 - s->cbps[0], dc = 1 << (s->cbps[0] - 1), max = (1 << s->cbps[0]) - 1;
++
++    for (int y = 0; y < h; y++) {
++        uint16_t *restrict dst = (uint16_t *)(picture->data[0] + y * picture->linesize[0]);
++        const float *restrict r = c[0].f_data + (size_t)y * w;
++        const float *restrict g = c[1].f_data + (size_t)y * w;
++        const float *restrict b = c[2].f_data + (size_t)y * w;
++        for (int x = 0; x < w; x++) {
++            dst[3 * x]     = av_clip(lrintf(r[x]) + dc, 0, max) << shift;
++            dst[3 * x + 1] = av_clip(lrintf(g[x]) + dc, 0, max) << shift;
++            dst[3 * x + 2] = av_clip(lrintf(b[x]) + dc, 0, max) << shift;
++        }
++    }
++}
++
+ static int jpeg2000_decode_tile(AVCodecContext *avctx, void *td,
+                                 int jobnr, int threadnr)
+ {
+@@ -2407,7 +2456,9 @@ static int jpeg2000_decode_tile(AVCodecContext *avctx, void *td,
+     if (tile->codsty[0].mct)
+         mct_decode(s, tile);
+ 
+-    if (s->precision <= 8) {
++    if (packed_rgb48(s, tile, picture)) {
++        write_rgb48(s, tile, picture);
++    } else if (s->precision <= 8) {
+         write_frame_8(s, tile, picture, 8);
+     } else {
+         int precision = picture->format == AV_PIX_FMT_XYZ12 ||
+@@ -2839,6 +2890,7 @@ static int jp2_find_codestream(Jpeg2000DecoderContext *s)
+ 
+ static av_cold int jpeg2000_decode_init(AVCodecContext *avctx)
+ {
++    static AVOnce t1f_once = AV_ONCE_INIT;
+     Jpeg2000DecoderContext *s = avctx->priv_data;
+ 
+     if (avctx->lowres)
+@@ -2851,6 +2903,7 @@ static av_cold int jpeg2000_decode_init(AVCodecContext *avctx)
+ 
+     ff_jpeg2000dsp_init(&s->dsp);
+     ff_jpeg2000_init_tier1_luts();
++    ff_thread_once(&t1f_once, t1f_init); // copies from those
+ 
+     return 0;
+ }
+@@ -2963,6 +3016,8 @@ static int jpeg2000_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+ static const AVOption options[] = {
+     { "lowres",  "Lower the decoding resolution by a power of two",
+         OFFSET(reduction_factor), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, JPEG2000_MAX_RESLEVELS - 1, VD },
++    { "skip_passes", "Leave out the finest coding passes of the top resolution level, for speed",
++        OFFSET(skip_passes), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, VD },
+     { NULL },
+ };
+ 
+diff --git a/libavcodec/jpeg2000dec.h b/libavcodec/jpeg2000dec.h
+index fce3823..7bb5173 100644
+--- a/libavcodec/jpeg2000dec.h
++++ b/libavcodec/jpeg2000dec.h
+@@ -120,6 +120,7 @@ typedef struct Jpeg2000DecoderContext {
+ 
+     /*options parameters*/
+     int             reduction_factor;
++    int             skip_passes; ///< finest coding passes to leave out of the top resolution level
+ } Jpeg2000DecoderContext;
+ 
+ #endif //AVCODEC_JPEG2000DEC_H
+diff --git a/libavcodec/jpeg2000dwt.c b/libavcodec/jpeg2000dwt.c
+index 9ee8122..e92315f 100644
+--- a/libavcodec/jpeg2000dwt.c
++++ b/libavcodec/jpeg2000dwt.c
+@@ -25,6 +25,8 @@
+  * Discrete wavelet transform
+  */
+ 
++#include <string.h>
++
+ #include "libavutil/error.h"
+ #include "libavutil/macros.h"
+ #include "libavutil/mem.h"
+@@ -400,6 +402,53 @@ static void sr_1d97_float(float *p, int i0, int i1)
+         p[2 * i + 1] += F_LFTG_ALPHA * (p[2 * i]     + p[2 * i + 2]);
+ }
+ 
++#define V_COLS 16 // columns lifted together
++
++/* The same steps as sr_1d97_float() on V_COLS lines at once. */
++static void sr_1d97_float_cols(float (*p)[V_COLS], int i0, int i1)
++{
++    int i, k;
++
++#define LIFT(d, op, coef, s0, s1)                                       \
++    for (k = 0; k < V_COLS; k++)                                        \
++        p[d][k] op coef * (p[s0][k] + p[s1][k])
++
++    for (i = 1; i <= 4; i++) {
++        memcpy(p[i0 - i],     p[i0 + i],     sizeof(*p));
++        memcpy(p[i1 + i - 1], p[i1 - i - 1], sizeof(*p));
++    }
++    for (i = (i0 >> 1) - 1; i < (i1 >> 1) + 2; i++)
++        LIFT(2 * i,     -=, F_LFTG_DELTA, 2 * i - 1, 2 * i + 1);
++    for (i = (i0 >> 1) - 1; i < (i1 >> 1) + 1; i++)
++        LIFT(2 * i + 1, -=, F_LFTG_GAMMA, 2 * i,     2 * i + 2);
++    for (i = (i0 >> 1); i < (i1 >> 1) + 1; i++)
++        LIFT(2 * i,     +=, F_LFTG_BETA,  2 * i - 1, 2 * i + 1);
++    for (i = (i0 >> 1); i < (i1 >> 1); i++)
++        LIFT(2 * i + 1, +=, F_LFTG_ALPHA, 2 * i,     2 * i + 2);
++#undef LIFT
++}
++
++/* One line, even and odd samples kept apart, which is how the bands arrive. */
++static void sr_line97_float(float *restrict e, float *restrict o, int n)
++{
++    int i, h = n >> 1;
++
++#define P(i) ((i) & 1 ? o : e)[(i) >> 1]
++    for (i = 1; i <= 4; i++) {
++        P(-i)        = P(i);
++        P(n + i - 1) = P(n - i - 1);
++    }
++#undef P
++    for (i = -1; i < h + 2; i++)
++        e[i] -= F_LFTG_DELTA * (o[i - 1] + o[i]);
++    for (i = -1; i < h + 1; i++)
++        o[i] -= F_LFTG_GAMMA * (e[i] + e[i + 1]);
++    for (i = 0; i < h + 1; i++)
++        e[i] += F_LFTG_BETA  * (o[i - 1] + o[i]);
++    for (i = 0; i < h; i++)
++        o[i] += F_LFTG_ALPHA * (e[i] + e[i + 1]);
++}
++
+ static void dwt_decode97_float(DWTContext *s, float *t)
+ {
+     int lev;
+@@ -420,21 +469,54 @@ static void dwt_decode97_float(DWTContext *s, float *t)
+         l = line + mh;
+         for (lp = 0; lp < lv; lp++) {
+             int i, j = 0;
++            float *row = data + w * lp;
++
++            if (!mh && lh >= 6) {
++                float *restrict e = s->f_linebuf + 8, *restrict o = e + (lh >> 1) + 16;
++                int low = (lh + 1) >> 1;
++                memcpy(e, row, low * sizeof(*e));
++                memcpy(o, row + low, (lh - low) * sizeof(*o));
++                sr_line97_float(e, o, lh);
++                for (i = 0; i < lh >> 1; i++) {
++                    row[2 * i]     = e[i];
++                    row[2 * i + 1] = o[i];
++                }
++                if (lh & 1)
++                    row[lh - 1] = e[lh >> 1];
++                continue;
++            }
++
+             // copy with interleaving
+             for (i = mh; i < lh; i += 2, j++)
+-                l[i] = data[w * lp + j];
++                l[i] = row[j];
+             for (i = 1 - mh; i < lh; i += 2, j++)
+-                l[i] = data[w * lp + j];
++                l[i] = row[j];
+ 
+             sr_1d97_float(line, mh, mh + lh);
+ 
+             for (i = 0; i < lh; i++)
+-                data[w * lp + i] = l[i];
++                row[i] = l[i];
+         }
+ 
+         // VER_SD
++        lp = 0;
++        if (lv >= 6) {
++            float (*cols)[V_COLS] = (float (*)[V_COLS])s->f_linebuf + 5;
++            for (; lp + V_COLS <= lh; lp += V_COLS) {
++                int i, j = 0;
++                for (i = mv; i < lv; i += 2, j++)
++                    memcpy(cols[mv + i], data + w * j + lp, sizeof(*cols));
++                for (i = 1 - mv; i < lv; i += 2, j++)
++                    memcpy(cols[mv + i], data + w * j + lp, sizeof(*cols));
++
++                sr_1d97_float_cols(cols, mv, mv + lv);
++
++                for (i = 0; i < lv; i++)
++                    memcpy(data + w * i + lp, cols[mv + i], sizeof(*cols));
++            }
++        }
+         l = line + mv;
+-        for (lp = 0; lp < lh; lp++) {
++        for (; lp < lh; lp++) {
+             int i, j = 0;
+             // copy with interleaving
+             for (i = mv; i < lv; i += 2, j++)
+@@ -560,7 +642,7 @@ int ff_jpeg2000_dwt_init(DWTContext *s, int border[2][2],
+         }
+     switch (type) {
+     case FF_DWT97:
+-        s->f_linebuf = av_malloc_array((maxlen + 12), sizeof(*s->f_linebuf));
++        s->f_linebuf = av_malloc_array(maxlen + 12, V_COLS * sizeof(*s->f_linebuf));
+         if (!s->f_linebuf)
+             return AVERROR(ENOMEM);
+         break;
+diff --git a/libavcodec/jpeg2000t1fast.h b/libavcodec/jpeg2000t1fast.h
+new file mode 100644
+index 0000000..2c01629
+--- /dev/null
++++ b/libavcodec/jpeg2000t1fast.h
+@@ -0,0 +1,266 @@
++/*
++ * JPEG 2000 code-block decoding for the plain code-block style that digital
++ * cinema uses. Same results as the generic passes in jpeg2000dec.c, faster:
++ * the state of four pixels of a column sits in one word, and the arithmetic
++ * decoder is inlined with its state in registers.
++ *
++ * This file is part of FFmpeg, under the LGPL 2.1 or later.
++ */
++
++#ifndef AVCODEC_JPEG2000T1FAST_H
++#define AVCODEC_JPEG2000T1FAST_H
++
++#include <string.h>
++
++#include "libavutil/attributes.h"
++#include "libavutil/intmath.h"
++#include "libavutil/macros.h"
++#include "jpeg2000.h"
++#include "mqc.h"
++
++/* One word per column of a four-row stripe:
++ *   bits 0-17   significance, 3 columns x 6 rows (one row above to one below)
++ *   bits 18, 31 sign of the pixel above and below the stripe
++ *   bits 19-30  for each row three bits: sign, refined, visited
++ * so that shifting by 3 * row brings any row to the place of the first. */
++#define T1F_SIG(n)  (1U << (n))
++#define T1F_NB      0x1EFU          // the eight neighbours
++#define T1F_SELF    T1F_SIG(4)
++#define T1F_SGN     19
++#define T1F_REF     (1U << 20)
++#define T1F_VIS     (1U << 21)
++#define T1F_ALL(b)  ((b) | (b) << 3 | (b) << 6 | (b) << 9)
++#define T1F_FLAGS   (1026 * 3 + 2)  // enough for every width * height <= 4096
++
++typedef struct T1FastMQ {
++    uint32_t a, c;
++    const uint8_t *bp;
++    uint8_t *cx;    // not an array here: that would keep the rest out of registers
++} T1FastMQ;
++
++static uint8_t t1f_sig_lut[4][512];
++static uint8_t t1f_sgn_lut[256];    // context, and the bit to flip in 0x80
++static struct { uint16_t qe; uint8_t nmps, nlps; } t1f_mq[2 * 47];
++
++static av_cold void t1f_init(void)
++{
++    static const uint16_t nb[9] = {
++        JPEG2000_T1_SIG_NW, JPEG2000_T1_SIG_N, JPEG2000_T1_SIG_NE,
++        JPEG2000_T1_SIG_W,  0,                 JPEG2000_T1_SIG_E,
++        JPEG2000_T1_SIG_SW, JPEG2000_T1_SIG_S, JPEG2000_T1_SIG_SE,
++    };
++    static const uint16_t sg[8] = {
++        JPEG2000_T1_SGN_W, JPEG2000_T1_SIG_N, JPEG2000_T1_SGN_E, JPEG2000_T1_SIG_W,
++        JPEG2000_T1_SGN_N, JPEG2000_T1_SIG_E, JPEG2000_T1_SGN_S, JPEG2000_T1_SIG_S,
++    };
++
++    for (int i = 0; i < 512; i++) {
++        int flags = 0;
++        for (int b = 0; b < 9; b++)
++            if (i >> b & 1)
++                flags |= nb[b];
++        for (int band = 0; band < 4; band++)
++            t1f_sig_lut[band][i] = ff_jpeg2000_getsigctxno(flags, band);
++    }
++    for (int i = 0; i < 256; i++) {
++        int flags = 0, xorbit, ctx;
++        for (int b = 0; b < 8; b++)
++            if (i >> b & 1)
++                flags |= sg[b];
++        ctx = ff_jpeg2000_getsgnctxno(flags, &xorbit);
++        t1f_sgn_lut[i] = ctx | (xorbit ? 0x80 : 0);
++    }
++    for (int i = 0; i < 2 * 47; i++) {
++        t1f_mq[i].qe   = ff_mqc_qe[i];
++        t1f_mq[i].nmps = ff_mqc_nmps[i];
++        t1f_mq[i].nlps = ff_mqc_nlps[i];
++    }
++}
++
++static av_always_inline void t1f_renorm(T1FastMQ *m)
++{
++    int n = 15 - av_log2(m->a);
++
++    do {
++        int k;
++        if (!(m->c & 0xff)) {
++            m->c -= 0x100;
++            if (*m->bp == 0xff) {
++                if (m->bp[1] > 0x8f)
++                    m->c++;
++                else {
++                    m->bp++;
++                    m->c += 2 + 0xfe00 - (*m->bp << 9);
++                }
++            } else {
++                m->bp++;
++                m->c += 1 + 0xff00 - (*m->bp << 8);
++            }
++        }
++        /* the lowest set bit marks how much of the byte is left */
++        k = FFMIN(n, 8 - ff_ctz(m->c));
++        m->a <<= k;
++        m->c <<= k;
++        n -= k;
++    } while (n);
++}
++
++static av_always_inline unsigned t1f_bit(T1FastMQ *m, unsigned ctx)
++{
++    unsigned st = m->cx[ctx], qe = t1f_mq[st].qe, bit = st & 1;
++
++    m->a -= qe;
++    if ((m->c >> 16) < m->a) {
++        if (m->a & 0x8000)
++            return bit;
++        if (m->a < qe) {
++            m->cx[ctx] = t1f_mq[st].nlps;
++            bit ^= 1;
++        } else
++            m->cx[ctx] = t1f_mq[st].nmps;
++    } else {
++        m->c -= m->a << 16;
++        if (m->a < qe)
++            m->cx[ctx] = t1f_mq[st].nmps;
++        else {
++            m->cx[ctx] = t1f_mq[st].nlps;
++            bit ^= 1;
++        }
++        m->a = qe;
++    }
++    t1f_renorm(m);
++    return bit;
++}
++
++/* The pixel in this row has become significant: read its sign, tell the neighbours. */
++static av_always_inline uint32_t t1f_sign(T1FastMQ *m, uint32_t *fp, uint32_t f, int stride,
++                                          int row, int *data, int mask)
++{
++    int s = 3 * row;
++    unsigned lu = (f >> s & 0xAA) |
++                  (fp[-1] >> (T1F_SGN + s) & 1) |
++                  (fp[ 1] >> (T1F_SGN + s) & 1) << 2 |
++                  (f >> (row ? T1F_SGN - 3 + s : 18) & 1) << 4 |
++                  (f >> (T1F_SGN + 3 + s) & 1) << 6;
++    unsigned ctx = t1f_sgn_lut[lu];
++    uint32_t sgn = t1f_bit(m, ctx & 0x7f) ^ ctx >> 7;
++
++    *data = sgn << 31 | mask;
++    fp[-1] |= T1F_SIG(5) << s;
++    fp[ 1] |= T1F_SIG(3) << s;
++    if (row == 0) {
++        fp[-stride]     |= sgn << 31 | T1F_SIG(16);
++        fp[-stride - 1] |= T1F_SIG(17);
++        fp[-stride + 1] |= T1F_SIG(15);
++    } else if (row == 3) {
++        fp[stride]      |= sgn << 18 | T1F_SIG(1);
++        fp[stride - 1]  |= T1F_SIG(2);
++        fp[stride + 1]  |= T1F_SIG(0);
++    }
++    return f | (sgn << T1F_SGN | T1F_SELF) << s;
++}
++
++static av_always_inline void t1f_sigpass(T1FastMQ *m, uint32_t *fp, int *data, int stride, int fstride,
++                                         int width, int rows, int mask, const uint8_t *lut)
++{
++    for (int x = 0; x < width; x++) {
++        uint32_t f = fp[x];
++        if (!f)
++            continue;
++        for (uint32_t todo = ~(f >> 4) & T1F_ALL(1U) & ((1U << 3 * rows) - 1); todo; todo &= todo - 1) {
++            int s = ff_ctz(todo);
++            uint32_t r = f >> s & T1F_NB;
++            if (!r)
++                continue;
++            if (t1f_bit(m, lut[r])) {
++                int row = s / 3U;
++                f = t1f_sign(m, fp + x, f, fstride, row, data + row * stride + x, mask);
++            }
++            f |= T1F_VIS << s;
++        }
++        fp[x] = f;
++    }
++}
++
++static av_always_inline void t1f_refpass(T1FastMQ *m, uint32_t *fp, int *data, int stride,
++                                         int width, int rows, int phalf)
++{
++    for (int x = 0; x < width; x++) {
++        uint32_t f = fp[x];
++        uint32_t todo = f >> 4 & ~(f >> 21) & T1F_ALL(1U);
++        if (!todo)
++            continue;
++        do {
++            int s = ff_ctz(todo);
++            uint32_t r = f >> s;
++            int *d = data + (s / 3U) * stride + x;
++            if (t1f_bit(m, r & T1F_REF ? 16 : r & T1F_NB ? 15 : 14))
++                *d |= phalf | phalf >> 1;
++            else
++                *d = (*d | phalf >> 1) & ~phalf;
++            f |= T1F_REF << s;
++            todo &= todo - 1;
++        } while (todo);
++        fp[x] = f;
++    }
++}
++
++static av_always_inline void t1f_clnpass(T1FastMQ *m, uint32_t *fp, int *data, int stride, int fstride,
++                                         int width, int rows, int mask, const uint8_t *lut)
++{
++    for (int x = 0; x < width; x++) {
++        uint32_t f = fp[x];
++        int row = 0;
++        if (!f && rows == 4) {
++            if (!t1f_bit(m, MQC_CX_RL))
++                continue;
++            row  = t1f_bit(m, MQC_CX_UNI) << 1;
++            row |= t1f_bit(m, MQC_CX_UNI);
++            f = t1f_sign(m, fp + x, f, fstride, row, data + row * stride + x, mask);
++            row++;
++        }
++        for (uint32_t todo = ~(f >> 4 | f >> 21) & T1F_ALL(1U) & ((1U << 3 * rows) - (1U << 3 * row));
++             todo; todo &= todo - 1) {
++            int s = ff_ctz(todo);
++            if (t1f_bit(m, lut[f >> s & T1F_NB])) {
++                row = s / 3U;
++                f = t1f_sign(m, fp + x, f, fstride, row, data + row * stride + x, mask);
++            }
++        }
++        fp[x] = f & ~T1F_ALL(T1F_VIS);
++    }
++}
++
++/* t1->data must be zero and t1->mqc freshly started; bpno and the passes already checked. */
++static void t1f_decode(Jpeg2000T1Context *t1, int width, int height, int bpno, int bandpos, int npasses)
++{
++    uint32_t flags[T1F_FLAGS];
++    const int fstride = width + 2, stride = t1->stride;
++    const uint8_t *lut = t1f_sig_lut[bandpos];
++    uint8_t cx[19];
++    T1FastMQ m = { t1->mqc.a, t1->mqc.c, t1->mqc.bp, cx };
++
++    memcpy(cx, t1->mqc.cx_states, sizeof(cx));
++    memset(flags, 0, sizeof(*flags) * fstride * ((height + 3) / 4 + 2));
++
++    for (int pass = 2; npasses-- > 0; ) {
++        int mask = (3U << (bpno + 1)) >> 1;
++        uint32_t *fp = flags + fstride + 1;
++        for (int y = 0; y < height; y += 4, fp += fstride) {
++            int rows = FFMIN(4, height - y), *data = t1->data + y * stride;
++            if (pass == 0)
++                t1f_sigpass(&m, fp, data, stride, fstride, width, rows, mask, lut);
++            else if (pass == 1)
++                t1f_refpass(&m, fp, data, stride, width, rows, 1 << (bpno + 1));
++            else
++                t1f_clnpass(&m, fp, data, stride, fstride, width, rows, mask, lut);
++        }
++        if (++pass == 3) {
++            pass = 0;
++            bpno--;
++        }
++    }
++    t1->mqc.bp = (uint8_t *)m.bp;
++}
++
++#endif /* AVCODEC_JPEG2000T1FAST_H */
+diff --git a/libavcodec/mediacodec_sw_buffer.c b/libavcodec/mediacodec_sw_buffer.c
+index 92428e8..91a5893 100644
+--- a/libavcodec/mediacodec_sw_buffer.c
++++ b/libavcodec/mediacodec_sw_buffer.c
+@@ -178,6 +178,35 @@ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
+ 
+ 
+ 
++int ff_mediacodec_sw_buffer_copy_p010(AVCodecContext *avctx,
++                                      MediaCodecDecContext *s,
++                                      uint8_t *data,
++                                      size_t size,
++                                      FFAMediaCodecBufferInfo *info,
++                                      AVFrame *frame)
++{
++    /* "stride" is in bytes, but some decoders report it in pixels */
++    size_t stride = s->stride < s->width * 2 ? s->stride * 2 : s->stride;
++    size_t row = FFALIGN(avctx->width, 2) * 2;
++
++    for (int i = 0; i < 2; i++) {
++        int height = i ? (avctx->height + 1) / 2 : avctx->height;
++        size_t start = (i ? s->slice_height + s->crop_top / 2 : s->crop_top) * stride +
++                       (s->crop_left & ~1) * 2;
++
++        /* info->offset is already part of what the codec gave us in "size" */
++        if (info->offset + start + (height - 1) * stride + row > size) {
++            av_log(avctx, AV_LOG_ERROR, "P010 output buffer is too small\n");
++            return AVERROR(EINVAL);
++        }
++        for (int y = 0; y < height; y++)
++            memcpy(frame->data[i] + y * frame->linesize[i],
++                   data + info->offset + start + y * stride,
++                   FFMIN(row, frame->linesize[i]));
++    }
++    return 0;
++}
++
+ void ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar(AVCodecContext *avctx,
+                                                             MediaCodecDecContext *s,
+                                                             uint8_t *data,
+diff --git a/libavcodec/mediacodec_sw_buffer.h b/libavcodec/mediacodec_sw_buffer.h
+index 574fb52..2d46f48 100644
+--- a/libavcodec/mediacodec_sw_buffer.h
++++ b/libavcodec/mediacodec_sw_buffer.h
+@@ -45,6 +45,13 @@ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
+                                                      FFAMediaCodecBufferInfo *info,
+                                                      AVFrame *frame);
+ 
++int ff_mediacodec_sw_buffer_copy_p010(AVCodecContext *avctx,
++                                      MediaCodecDecContext *s,
++                                      uint8_t *data,
++                                      size_t size,
++                                      FFAMediaCodecBufferInfo *info,
++                                      AVFrame *frame);
++
+ void ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar(AVCodecContext *avctx,
+                                                      MediaCodecDecContext *s,
+                                                      uint8_t *data,
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index 0551370..ce4e35e 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -26,16 +26,24 @@
+ #include <string.h>
+ 
+ #include "libavutil/avassert.h"
++#include "libavutil/avstring.h"
++#include "libavutil/dovi_meta.h"
++#include "libavutil/frame.h"
++#include "libavutil/mathematics.h"
+ #include "libavutil/common.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/intreadwrite.h"
+ #include "libavutil/pixfmt.h"
++#include "libavutil/time.h"
+ #include "libavutil/internal.h"
+ 
+ #include "avcodec.h"
+ #include "codec_internal.h"
+ #include "decode.h"
++#include "dovi_rpu.h"
++#include "h2645_parse.h"
++#include "hevc/hevc.h"
+ #include "h264_parse.h"
+ #include "h264_ps.h"
+ #include "hevc/parse.h"
+@@ -60,8 +68,96 @@ typedef struct MediaCodecContext {
+     int use_ndk_codec;
+     // Ref. MediaFormat KEY_OPERATING_RATE
+     int operating_rate;
++
++    /* Dolby Vision: the decoder drops the RPU, so read it from each packet and
++     * put it back on the frame with the same timestamp. */
++#define MAX_RPU_QUEUE 64
++    DOVIContext dovi;
++    H2645Packet nals;
++    struct { int64_t us; AVFrame *meta; } rpu[MAX_RPU_QUEUE];
++    int nb_rpu;
+ } MediaCodecContext;
+ 
++static void rpu_drop(MediaCodecContext *s, int n)
++{
++    for (int i = 0; i < n; i++)
++        av_frame_free(&s->rpu[i].meta);
++    s->nb_rpu -= n;
++    memmove(s->rpu, s->rpu + n, s->nb_rpu * sizeof(s->rpu[0]));
++}
++
++static int64_t rpu_time(AVCodecContext *avctx, int64_t ts)
++{
++    if (ts == AV_NOPTS_VALUE || !avctx->pkt_timebase.num || !avctx->pkt_timebase.den)
++        return ts;
++    return av_rescale_q(ts, avctx->pkt_timebase, AV_TIME_BASE_Q);
++}
++
++#if CONFIG_HEVC_MEDIACODEC_DECODER
++static void rpu_read(AVCodecContext *avctx, const AVPacket *pkt)
++{
++    MediaCodecContext *s = avctx->priv_data;
++    const H2645NAL *nal = NULL;
++    AVFrame *meta;
++
++    if (!s->dovi.cfg.dv_profile || !pkt->size || pkt->pts == AV_NOPTS_VALUE)
++        return;
++    if (ff_h2645_packet_split(&s->nals, pkt->data, pkt->size, avctx, 0,
++                              AV_CODEC_ID_HEVC, 0) < 0)
++        return;
++    for (int i = s->nals.nb_nals - 1; i >= 0 && !nal; i--)
++        if (s->nals.nals[i].type == HEVC_NAL_UNSPEC62 && s->nals.nals[i].size > 2 &&
++            !s->nals.nals[i].nuh_layer_id)
++            nal = &s->nals.nals[i];
++    if (!nal || ff_dovi_rpu_parse(&s->dovi, nal->data + 2, nal->size - 2,
++                                  avctx->err_recognition) < 0)
++        return;
++    if (!(meta = av_frame_alloc()))
++        return;
++    if (ff_dovi_attach_side_data(&s->dovi, meta) < 0 || !meta->nb_side_data) {
++        av_frame_free(&meta);
++        return;
++    }
++    if (s->nb_rpu == MAX_RPU_QUEUE)
++        rpu_drop(s, 1);
++    s->rpu[s->nb_rpu].us     = rpu_time(avctx, pkt->pts);
++    s->rpu[s->nb_rpu++].meta = meta;
++}
++#endif
++
++static int rpu_attach(AVCodecContext *avctx, AVFrame *frame, int ret)
++{
++    MediaCodecContext *s = avctx->priv_data;
++    int64_t us;
++    int best = -1, kept = 0;
++
++    if (ret < 0 || !s->nb_rpu)
++        return ret;
++    us = rpu_time(avctx, frame->pts);
++    for (int i = 0; i < s->nb_rpu; i++)
++        if (best < 0 || FFABS(s->rpu[i].us - us) < FFABS(s->rpu[best].us - us))
++            best = i;
++    /* a container tick (1 ms in Matroska) may be lost to rounding, never a frame */
++    if (FFABS(s->rpu[best].us - us) <= 2000) {
++        AVFrameSideData *sd = av_frame_get_side_data(s->rpu[best].meta, AV_FRAME_DATA_DOVI_METADATA);
++        AVBufferRef *buf = sd ? av_buffer_ref(sd->buf) : NULL;
++        if (buf && !av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_DOVI_METADATA, buf))
++            av_buffer_unref(&buf);
++    } else {
++        av_log(avctx, AV_LOG_WARNING, "No Dolby Vision RPU for the frame at %"PRId64" us\n", us);
++    }
++    /* frames come out in display order, so older entries are finished with;
++     * packets are queued in decode order, so they can be anywhere in the list */
++    for (int i = 0; i < s->nb_rpu; i++) {
++        if (s->rpu[i].us <= us + 2000)
++            av_frame_free(&s->rpu[i].meta);
++        else
++            s->rpu[kept++] = s->rpu[i];
++    }
++    s->nb_rpu = kept;
++    return ret;
++}
++
+ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+ {
+     MediaCodecContext *s = avctx->priv_data;
+@@ -70,6 +166,9 @@ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+     s->ctx = NULL;
+ 
+     av_packet_unref(&s->buffered_pkt);
++    rpu_drop(s, s->nb_rpu);
++    ff_h2645_packet_uninit(&s->nals);
++    ff_dovi_ctx_unref(&s->dovi);
+ 
+     return 0;
+ }
+@@ -353,6 +452,13 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+         ret = hevc_set_extradata(avctx, format);
+         if (ret < 0)
+             goto done;
++
++        s->dovi.logctx = avctx;
++        {
++            const AVPacketSideData *sd = ff_get_coded_side_data(avctx, AV_PKT_DATA_DOVI_CONF);
++            if (sd && sd->size >= sizeof(s->dovi.cfg))
++                s->dovi.cfg = *(AVDOVIDecoderConfigurationRecord *)sd->data;
++        }
+         break;
+ #endif
+ #if CONFIG_MPEG2_MEDIACODEC_DECODER
+@@ -452,6 +558,10 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+     s->ctx->delay_flush = s->delay_flush;
+     s->ctx->use_ndk_codec = s->use_ndk_codec;
++    /* 5 and 20 are not viewable without the RPU, which 8-bit output would ruin */
++    s->ctx->want_p010 = avctx->codec_id == AV_CODEC_ID_HEVC &&
++                        (avctx->profile == AV_PROFILE_HEVC_MAIN_10 || s->dovi.cfg.dv_profile);
++    s->ctx->require_p010 = s->dovi.cfg.dv_profile == 5 || s->dovi.cfg.dv_profile == 20;
+ 
+     if ((ret = ff_mediacodec_dec_init(avctx, s->ctx, codec_mime, format)) < 0) {
+         s->ctx = NULL;
+@@ -488,7 +598,7 @@ done:
+     return ret;
+ }
+ 
+-static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
++static int mediacodec_receive_raw(AVCodecContext *avctx, AVFrame *frame)
+ {
+     MediaCodecContext *s = avctx->priv_data;
+     int ret;
+@@ -508,6 +618,7 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+         return ret;
+ 
+     /* feed decoder */
++    int64_t stalled = 0;
+     while (1) {
+         if (s->ctx->current_input_buffer < 0 && !s->ctx->draining) {
+             /* poll for input space */
+@@ -521,11 +632,23 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+                  * return EAGAIN, which violate the design.
+                  */
+                 if (ff_AMediaCodec_infoTryAgainLater(s->ctx->codec, index) &&
+-                    ret == AVERROR(EAGAIN))
++                    ret == AVERROR(EAGAIN)) {
++                    /* A decoder that takes and gives nothing would hold the
++                     * caller here for good. */
++                    int64_t now = av_gettime_relative();
++                    if (!stalled)
++                        stalled = now;
++                    if (now - stalled > 1000000) {
++                        av_log(avctx, AV_LOG_ERROR, "The decoder has stalled\n");
++                        return AVERROR_EXTERNAL;
++                    }
++                    av_usleep(1000);
+                     continue;
++                }
+                 return ret;
+             }
+             s->ctx->current_input_buffer = index;
++            stalled = 0;
+         }
+ 
+         /* try to flush any buffered packet data */
+@@ -566,16 +689,27 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+         } else if (ret < 0) {
+             return ret;
+         }
++#if CONFIG_HEVC_MEDIACODEC_DECODER
++        if (avctx->codec_id == AV_CODEC_ID_HEVC)
++            rpu_read(avctx, &s->buffered_pkt);
++#endif
+     }
+ 
+     return AVERROR(EAGAIN);
+ }
+ 
++static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
++{
++    return rpu_attach(avctx, frame, mediacodec_receive_raw(avctx, frame));
++}
++
+ static void mediacodec_decode_flush(AVCodecContext *avctx)
+ {
+     MediaCodecContext *s = avctx->priv_data;
+ 
+     av_packet_unref(&s->buffered_pkt);
++    rpu_drop(s, s->nb_rpu);
++    ff_dovi_ctx_flush(&s->dovi);
+ 
+     ff_mediacodec_dec_flush(avctx, s->ctx);
+ }
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index 4fe8998..7ce103a 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -28,6 +28,7 @@
+ #include "libavutil/hwcontext_mediacodec.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/log.h"
++#include "libavutil/pixdesc.h"
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/time.h"
+ #include "libavutil/timestamp.h"
+@@ -192,6 +193,7 @@ enum {
+     COLOR_FormatYUV420Planar                              = 0x13,
+     COLOR_FormatYUV420SemiPlanar                          = 0x15,
+     COLOR_FormatYCbYCr                                    = 0x19,
++    COLOR_FormatYUVP010                                   = 0x36,
+     COLOR_FormatAndroidOpaque                             = 0x7F000789,
+     COLOR_QCOM_FormatYUV420SemiPlanar                     = 0x7fa30c00,
+     COLOR_QCOM_FormatYUV420SemiPlanar32m                  = 0x7fa30c04,
+@@ -209,6 +211,7 @@ static const struct {
+ 
+     { COLOR_FormatYUV420Planar,                              AV_PIX_FMT_YUV420P },
+     { COLOR_FormatYUV420SemiPlanar,                          AV_PIX_FMT_NV12    },
++    { COLOR_FormatYUVP010,                                   AV_PIX_FMT_P010LE  },
+     { COLOR_QCOM_FormatYUV420SemiPlanar,                     AV_PIX_FMT_NV12    },
+     { COLOR_QCOM_FormatYUV420SemiPlanar32m,                  AV_PIX_FMT_NV12    },
+     { COLOR_QCOM_FormatYUV420PackedSemiPlanar64x32Tile2m8ka, AV_PIX_FMT_NV12    },
+@@ -494,6 +497,11 @@ static int mediacodec_wrap_sw_video_buffer(AVCodecContext *avctx,
+     case COLOR_QCOM_FormatYUV420SemiPlanar32m:
+         ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(avctx, s, data, size, info, frame);
+         break;
++    case COLOR_FormatYUVP010:
++        ret = ff_mediacodec_sw_buffer_copy_p010(avctx, s, data, size, info, frame);
++        if (ret < 0)
++            goto done;
++        break;
+     case COLOR_TI_FormatYUV420PackedSemiPlanar:
+     case COLOR_TI_FormatYUV420PackedSemiPlanarInterlaced:
+         ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar(avctx, s, data, size, info, frame);
+@@ -596,6 +604,13 @@ static int mediacodec_dec_parse_video_format(AVCodecContext *avctx, MediaCodecDe
+         ret = AVERROR(EINVAL);
+         goto fail;
+     }
++    if (s->require_p010 && s->has_output_format && !s->surface &&
++        avctx->pix_fmt != AV_PIX_FMT_P010LE) {
++        av_log(avctx, AV_LOG_ERROR, "Dolby Vision needs untouched 10-bit frames, "
++               "decoder %s returned %s\n", s->codec_name, av_get_pix_fmt_name(avctx->pix_fmt));
++        ret = AVERROR(ENOSYS);
++        goto fail;
++    }
+ 
+     /* Until the codec signals a format change, the output format is the one
+      * set up by configure(), before the codec has seen any input. Its crop
+@@ -861,6 +876,10 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
+     if (ret < 0)
+         goto fail;
+ 
++    /* with a surface the display path picks the format */
++    if (s->want_p010 && !s->surface)
++        ff_AMediaFormat_setInt32(format, "color-format", COLOR_FormatYUVP010);
++
+     status = ff_AMediaCodec_configure(s->codec, format, s->surface, NULL, 0);
+     if (status < 0) {
+         char *desc = ff_AMediaFormat_toString(format);
+diff --git a/libavcodec/mediacodecdec_common.h b/libavcodec/mediacodecdec_common.h
+index 15a3539..63ee7bd 100644
+--- a/libavcodec/mediacodecdec_common.h
++++ b/libavcodec/mediacodecdec_common.h
+@@ -73,6 +73,8 @@ typedef struct MediaCodecDecContext {
+     ssize_t current_input_buffer;
+ 
+     bool delay_flush;
++    int want_p010;    ///< ask for 10-bit P010 when copying frames
++    int require_p010; ///< fail unless frames come back as 10-bit P010
+     atomic_int serial;
+ 
+     bool use_ndk_codec;

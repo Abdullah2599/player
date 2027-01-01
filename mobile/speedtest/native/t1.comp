@@ -1,0 +1,144 @@
+#version 450
+// JPEG 2000 code-block (tier-1) decoding, one block per invocation. Same results as jpeg2000t1fast.h, whose layout of
+// the flag words it shares. Written as a loop with a single arithmetic-decoder step, so that neighbours that are at
+// different places in their blocks still run it together.
+// FLAGS: where the 34 x 10 flag words live. 0 private memory, 1 workgroup memory, 2 a buffer
+#if FLAGS == 1
+#define LS 16
+#else
+#define LS 64
+#endif
+layout(local_size_x = LS) in;
+struct Block { uint off, len, w, h; int bpno; uint band, passes; };
+layout(std430, binding = 0) readonly buffer A { uint n; uint pad; Block blocks[]; };
+layout(std430, binding = 1) readonly buffer B { uint bytes[]; };
+layout(std430, binding = 2) readonly buffer C { uint mq[94]; uint cx0[19]; uint sgn_lut[256]; uint sig_lut[2048]; };
+layout(std430, binding = 3) buffer D { uint px[]; }; // zero on entry; sign and magnitude, 32 x 32 a block
+#if FLAGS == 0
+uint fl[340];
+#define F(i) fl[i]
+#elif FLAGS == 1
+shared uint fl[340 * LS];
+#define F(i) fl[(i) * LS + gl_LocalInvocationIndex]
+#else
+layout(std430, binding = 4) buffer E { uint fl[]; }; // zero on entry
+#define F(i) fl[(gl_WorkGroupID.x * 340u + (i)) * LS + gl_LocalInvocationIndex]
+#endif
+
+const uint NB = 0x1EFu, SELF = 1u << 4, REF = 1u << 20, VIS = 1u << 21, ROWS = 0x249u;
+const uint CODE = 0u, SIGN = 1u, RUN = 2u, RUN1 = 3u, RUN2 = 4u;
+uint a, c, bp;
+#if FLAGS == 0
+uint cx_[19];
+#define CX(i) cx_[i]
+#else // read and written at every step, and private arrays can be slow
+shared uint cx_[19 * LS];
+#define CX(i) cx_[(i) * LS + gl_LocalInvocationIndex]
+#endif
+
+uint byteAt(uint i) { return bitfieldExtract(bytes[i >> 2], int(i & 3u) * 8, 8); }
+void bytein() {
+    if (byteAt(bp) == 0xffu) {
+        uint b = byteAt(bp + 1u);
+        if (b > 0x8fu) c++;
+        else { bp++; c += 0xfe02u - (b << 9); }
+    } else { bp++; c += 0xff01u - (byteAt(bp) << 8); }
+}
+uint decode(uint ctx) {
+    uint st = CX(ctx), e = mq[st], qe = e & 0xffffu, bit = st & 1u;
+    a -= qe;
+    bool lps = (c >> 16) >= a;
+    if (!lps && (a & 0x8000u) != 0u) return bit;
+    bool less = a < qe;
+    if (lps) { c -= a << 16; a = qe; }
+    if (lps != less) { bit ^= 1u; CX(ctx) = e >> 24; } else CX(ctx) = bitfieldExtract(e, 16, 8);
+    int left = 15 - findMSB(a);
+    do {
+        if ((c & 0xffu) == 0u) { c -= 0x100u; bytein(); }
+        int k = min(left, 8 - findLSB(c));
+        a <<= k; c <<= k; left -= k;
+    } while (left > 0);
+    return bit;
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= n) return;
+    Block k = blocks[id];
+    if (k.passes == 0u) return;
+    uint fs = k.w + 2u, stripes = (k.h + 3u) >> 2;
+#if FLAGS != 2
+    for (uint i = 0u; i < fs * (stripes + 2u); i++) F(i) = 0u;
+#endif
+    for (uint i = 0u; i < 19u; i++) CX(i) = cx0[i];
+    bp = k.off;
+    c = (byteAt(bp) ^ 0xffu) << 16; bytein(); c <<= 7; a = 0x8000u;
+
+    int b = k.bpno + 1;
+    uint pass = 2u, passes = k.passes, x = 0u, y = 0u, f = 0u, todo = 0u, mode = CODE, s = 0u, run = 0u, flip = 0u, at = 0u;
+    bool loaded = false, done = false;
+    for (;;) {
+        // the next decision to read, and its context
+        uint ctx;
+        if (mode == CODE) {
+            for (;;) {
+                if (todo != 0u) {
+                    s = uint(findLSB(todo)); todo &= todo - 1u;
+                    if (pass == 0u && ((f >> s) & NB) == 0u) continue;
+                    break;
+                }
+                if (loaded) { F(at) = pass == 2u ? f & ~(VIS * ROWS) : f; x++; }
+                loaded = true;
+                if (x == k.w) {
+                    x = 0u;
+                    if (++y == stripes) {
+                        y = 0u;
+                        if (--passes == 0u) { done = true; break; }
+                        if (pass == 2u) { pass = 0u; b--; } else pass++;
+                    }
+                }
+                at = (y + 1u) * fs + x + 1u;
+                f = F(at);
+                uint rows = min(4u, k.h - 4u * y);
+                if (pass == 2u && f == 0u && rows == 4u) { mode = RUN; break; }
+                if (pass == 1u) todo = f >> 4 & ~(f >> 21) & ROWS;
+                else if (f != 0u || pass == 2u) todo = ~(f >> 4 | f >> 21) & ROWS & ((1u << 3u * rows) - 1u);
+            }
+            if (done) break;
+        }
+        uint r = f >> s;
+        if (mode == CODE) ctx = pass != 1u ? sig_lut[k.band * 512u + (r & NB)] : (r & REF) != 0u ? 16u : (r & NB) != 0u ? 15u : 14u;
+        else if (mode == SIGN) {
+            uint lu = r & 0xAAu | (F(at - 1u) >> 19u + s & 1u) | (F(at + 1u) >> 19u + s & 1u) << 2 |
+                      (f >> (s != 0u ? 16u + s : 18u) & 1u) << 4 | (f >> 22u + s & 1u) << 6;
+            ctx = sgn_lut[lu]; flip = ctx >> 7; ctx &= 0x7fu;
+        } else ctx = mode == RUN ? 18u : 17u;
+
+        uint bit = decode(ctx);
+
+        if (mode == CODE) {
+            if (pass == 1u) {
+                uint p = id * 1024u + (4u * y + s / 3u) * 32u + x, h = 1u << b;
+                px[p] = (px[p] | h >> 1) & ~h | (bit != 0u ? h : 0u);
+                f |= REF << s;
+            } else {
+                if (pass == 0u) f |= VIS << s;
+                if (bit != 0u) mode = SIGN;
+            }
+        } else if (mode == SIGN) {
+            uint sg = bit ^ flip;
+            px[id * 1024u + (4u * y + s / 3u) * 32u + x] = sg << 31 | (3u << b) >> 1;
+            F(at - 1u) |= 1u << 5u + s;
+            F(at + 1u) |= 1u << 3u + s;
+            if (s == 0u) {
+                F(at - fs) |= sg << 31 | 1u << 16; F(at - fs - 1u) |= 1u << 17; F(at - fs + 1u) |= 1u << 15;
+            } else if (s == 9u) {
+                F(at + fs) |= sg << 18 | 2u; F(at + fs - 1u) |= 4u; F(at + fs + 1u) |= 1u;
+            }
+            f |= (sg << 19 | SELF) << s;
+            mode = CODE;
+        } else if (mode == RUN) mode = bit != 0u ? RUN1 : CODE;
+        else if (mode == RUN1) { run = bit << 1; mode = RUN2; }
+        else { s = 3u * (run | bit); todo = ROWS & ~((2u << s) - 1u); mode = SIGN; }
+    }
+}
