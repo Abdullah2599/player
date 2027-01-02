@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -56,6 +57,7 @@ fun PlayerScreen(window: Window, audio: AudioManager, leave: () -> Unit) {
     var touched by remember { mutableIntStateOf(0) } // restarts the auto-hide timer
     val rootFocus = remember { FocusRequester() }
     val playFocus = remember { FocusRequester() }
+    val topFocus = remember { FocusRequester() }
     val panelFocus = remember { FocusRequester() }
 
     LaunchedEffect(controls, panel, Player.paused, touched) {
@@ -176,7 +178,7 @@ fun PlayerScreen(window: Window, audio: AudioManager, leave: () -> Unit) {
                 style = MaterialTheme.typography.titleLarge)
         }
 
-        if (controls && panel == null) Controls(playFocus, { touched++ }, { panel = it }, leave)
+        if (controls && panel == null) Controls(playFocus, topFocus, { touched++ }, { panel = it }, leave)
 
         panel?.let { open ->
             Surface(Modifier.align(Alignment.CenterEnd).fillMaxHeight().widthIn(max = 380.dp).fillMaxWidth(0.9f), color = Color(0xF014151A)) {
@@ -230,13 +232,14 @@ private fun Pill(label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun BoxScope.Controls(playFocus: FocusRequester, touch: () -> Unit, open: (Panel) -> Unit, leave: () -> Unit) {
+private fun BoxScope.Controls(playFocus: FocusRequester, topFocus: FocusRequester, touch: () -> Unit, open: (Panel) -> Unit, leave: () -> Unit) {
     val shade = Color(0xCC000000)
     BoxWithConstraints(Modifier.align(Alignment.TopCenter).fillMaxWidth().background(Brush.verticalGradient(listOf(shade, Color(0x99000000), Color.Transparent)))
         .safeDrawingPadding().padding(start = 4.dp, end = 8.dp, top = 4.dp, bottom = 16.dp)) {
         val wide = maxWidth > 600.dp
         val buttons: @Composable (Modifier) -> Unit = { size ->
-            IconLabel(if (Player.fill) R.drawable.ic_fit else R.drawable.ic_fill, if (Player.fill) tr("Fit") else tr("Fill"), size) { touch(); Player.chooseFill(!Player.fill) }
+            IconLabel(if (Player.fill) R.drawable.ic_fit else R.drawable.ic_fill, if (Player.fill) tr("Fit") else tr("Fill"),
+                size.focusRequester(topFocus).focusProperties { down = playFocus }) { touch(); Player.chooseFill(!Player.fill) }
             Panel.entries.forEach { p -> IconLabel(p.icon, tr(p.label), size) { open(p) } }
         }
         Column {
@@ -273,7 +276,8 @@ private fun BoxScope.Controls(playFocus: FocusRequester, touch: () -> Unit, open
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(clock((dragged ?: Player.position.toFloat()).toDouble()))
                 Slider((dragged ?: Player.position.toFloat()).coerceIn(0f, length), { dragged = it; touch(); Player.seek(it.toDouble(), exact = false) },
-                    Modifier.weight(1f).padding(horizontal = 12.dp).tvFocusRing(), valueRange = 0f..length,
+                    Modifier.weight(1f).padding(horizontal = 12.dp).focusProperties { up = topFocus; down = playFocus }
+                        .tvFocusRing(), valueRange = 0f..length,
                     onValueChangeFinished = { dragged?.let { Player.seek(it.toDouble()) }; dragged = null })
                 Text(clock(Player.duration))
             }
@@ -282,7 +286,8 @@ private fun BoxScope.Controls(playFocus: FocusRequester, touch: () -> Unit, open
                 Row(Modifier.weight(1f), Arrangement.spacedBy(8.dp, Alignment.End)) { if (wide) { if (Player.chapters > 1) chapters() else back() } }
                 Row(Modifier.padding(horizontal = 12.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
                     IconButton({ touch(); Player.previous() }, modifier = Modifier.tvFocusRing(CircleShape)) { Icon(painterResource(R.drawable.ic_previous), tr("Previous"), Modifier.size(28.dp)) }
-                    FilledIconButton({ touch(); Player.togglePause() }, Modifier.size(60.dp).focusRequester(playFocus).tvFocusRing(CircleShape)) {
+                    FilledIconButton({ touch(); Player.togglePause() }, Modifier.size(60.dp).focusRequester(playFocus)
+                        .focusProperties { up = topFocus }.tvFocusRing(CircleShape)) {
                         Icon(painterResource(if (Player.paused) R.drawable.ic_play else R.drawable.ic_pause), if (Player.paused) tr("Play") else tr("Pause"), Modifier.size(34.dp))
                     }
                     IconButton({ touch(); Player.next() }, modifier = Modifier.tvFocusRing(CircleShape)) { Icon(painterResource(R.drawable.ic_next), tr("Next"), Modifier.size(28.dp)) }

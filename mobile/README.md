@@ -22,14 +22,14 @@ On first start it asks for access to all files, because a DCP is a folder and th
 - Fill: one tap enlarges the picture to the whole screen, for films with black bars inside the frame.
 - Zoom from 50% to 400%: pinch, and move two fingers to look around. Also under Picture.
 - Gestures: tap for the controls, double-tap the left or right third to jump 10 seconds and the middle to pause, slide up or down for brightness (left) and volume (right).
-- TV remote: D-pad moves between all controls with a visible focus ring. With the controls hidden, left/right seeks 10 seconds and centre shows the controls. Media play/pause, next, previous, fast-forward and rewind buttons work as well.
+- TV remote: D-pad moves between all controls with a visible focus ring. Up from Play or the seek bar goes directly to the top toolbar, where the settings panels live. With the controls hidden, left/right seeks 10 seconds and centre shows the controls. Media play/pause, next, previous, fast-forward and rewind buttons work as well.
 - Storage on Android 9: every mounted volume is listed, including USB drives, using the per-volume external directories plus a mount fallback. Refresh re-scans after plugging in a drive.
 - Screenshots: the whole picture with its captions, at the size it is decoded at, whatever the zoom and the screen.
 - Subtitle position and size, under Tracks. Kept for every film.
 - 1.43:1 unsqueeze, automatic for DCPs marked as laser-squeezed and manual for everything else.
 - Tracks, external audio and subtitles, delays (sound up to 10 minutes either way), speed, frame step, A-B repeat, Go To, queue, history, resume, screenshots, statistics.
-- Audio pass-through, off by default: under Tracks, choose AC-3, E-AC-3, DTS, DTS-HD or TrueHD to send them to the TV or receiver without decoding. Optical S/PDIF carries only AC-3, E-AC-3 and DTS; the TV's own digital audio output must also be set to bitstream, not PCM.
-- HDR: on a display that reports HDR10, HLG or Dolby Vision, HDR pass-through is enabled by default. More shows what the display reports. If mpv's Vulkan renderer or HDR path breaks the picture, turn either off there.
+- Audio pass-through, on by default on TV and off on phones: under Tracks, choose AC-3, E-AC-3, DTS, DTS-HD or TrueHD to send them to the TV or receiver without decoding. Optical S/PDIF carries only AC-3, E-AC-3 and DTS; the TV's own digital audio output must also be set to bitstream, not PCM.
+- HDR: on Android 11+ displays that report HDR10, HLG or Dolby Vision, HDR pass-through starts on. On Android 9 TV sets, Cinema Player starts with the more compatible OpenGL renderer and HDR pass-through off so a first playback cannot end up as a black HDR window. Open More to switch Vulkan and HDR pass-through on for testing. More also shows what the display reports.
 
 ## TV playback badges and decoding limits
 

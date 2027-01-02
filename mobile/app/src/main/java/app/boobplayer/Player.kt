@@ -2,8 +2,11 @@ package app.boobplayer
 
 import android.app.Application
 import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Environment
@@ -97,6 +100,7 @@ object Player {
     var audioPassthrough by mutableStateOf(false); private set // sends the chosen codecs untouched
     var audioCodecs by mutableStateOf(SpdifCodec.DEFAULT); private set
     var hardware by mutableStateOf(true); private set // MediaCodec hardware decoding; mpv copies frames for its colour path
+    var isTelevision by mutableStateOf(false); private set
     var vulkan by mutableStateOf(true); private set
     var proxy by mutableStateOf(Proxy.K1); private set
     var repeat by mutableStateOf(Repeat.OFF); private set
@@ -128,14 +132,23 @@ object Player {
     fun start(application: Application) {
         if (::app.isInitialized) return
         app = application
+        val uiMode = app.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
+        isTelevision = uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+            app.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
+            app.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
         Lang.start()
         history = History(File(app.filesDir, "history.json"))
-        vulkan = prefs.getBoolean("vulkan", true)
+        // Android 9 TV GPUs often advertise Vulkan while their vendor build cannot present mpv's
+        // gpu-next frames. Start with the OpenGL renderer on those sets; it can be switched in More.
+        val legacyTv = isTelevision && Build.VERSION.SDK_INT <= 28
+        vulkan = prefs.getBoolean("vulkan", !legacyTv)
         hardware = prefs.getBoolean("hardware-decoding", true)
         proxy = if (prefs.getInt("proxy", 0) > 0) Proxy.K15 else Proxy.K1
-        // On an HDR TV, signal the source's HDR whenever possible instead of tone-mapping it to SDR.
-        passthrough = (if (prefs.contains("passthrough")) prefs.getBoolean("passthrough", false) else displayIsHdr) && displayIsHdr
-        audioPassthrough = prefs.getBoolean("audio-passthrough", false)
+        // Signal HDR when the display can do it and the renderer is known to support the handoff.
+        val hdrDefault = displayIsHdr && vulkan
+        passthrough = (if (prefs.contains("passthrough")) prefs.getBoolean("passthrough", false) else hdrDefault) && displayIsHdr
+        // A TV with optical/HDMI audio needs compressed formats left intact. Phones keep PCM by default.
+        audioPassthrough = if (prefs.contains("audio-passthrough")) prefs.getBoolean("audio-passthrough", false) else isTelevision
         audioCodecs = if (prefs.contains("audio-passthrough-codecs")) SpdifCodec.parse(prefs.getString("audio-passthrough-codecs", null)) else SpdifCodec.DEFAULT
         if (audioPassthrough && audioCodecs.isEmpty()) audioCodecs = SpdifCodec.DEFAULT
         audioSpdif = SpdifCodec.list(audioPassthrough, audioCodecs)
