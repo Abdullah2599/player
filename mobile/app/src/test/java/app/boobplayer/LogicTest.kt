@@ -154,6 +154,14 @@ class LogicTest {
         assertEquals(12f, delayCentre(0f, 12.3f)); assertEquals(0f, delayCentre(-30f, 0f))
     }
 
+    @Test fun `external app directories map back to public storage roots`() {
+        assertEquals("/storage/emulated/0", externalStorageRoot("/storage/emulated/0/Android/data/app.boobplayer/files"))
+        assertEquals("/storage/1A2B-3C4D", externalStorageRoot("/storage/1A2B-3C4D/Android/data/app.boobplayer/files"))
+        assertNull(externalStorageRoot("/storage/emulated/0/Download"))
+        assertNull(externalStorageRoot("/data/user/0/app.boobplayer/files"))
+        assertNull(externalStorageRoot("/storage/Android/foo"))
+    }
+
     @Test fun `audio pass-through lists the chosen codecs for mpv`() {
         assertEquals("", SpdifCodec.list(false, setOf(SpdifCodec.AC3)))
         assertEquals("", SpdifCodec.list(true, emptySet()))
