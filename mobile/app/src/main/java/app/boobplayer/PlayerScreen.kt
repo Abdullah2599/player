@@ -1,6 +1,7 @@
 package app.boobplayer
 
 import android.media.AudioManager
+import android.view.KeyEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.Window
@@ -11,11 +12,14 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -23,8 +27,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
@@ -45,14 +54,53 @@ fun PlayerScreen(window: Window, audio: AudioManager, leave: () -> Unit) {
     var panel by remember { mutableStateOf<Panel?>(null) }
     var hint by remember { mutableStateOf<Hint?>(null) }
     var touched by remember { mutableIntStateOf(0) } // restarts the auto-hide timer
+    val rootFocus = remember { FocusRequester() }
+    val playFocus = remember { FocusRequester() }
+    val panelFocus = remember { FocusRequester() }
 
-    LaunchedEffect(controls, Player.paused, touched) {
-        if (controls && !Player.paused) { delay(4000); controls = false }
+    LaunchedEffect(controls, panel, Player.paused, touched) {
+        if (controls && panel == null && !Player.paused) { delay(4000); controls = false }
     }
     LaunchedEffect(hint) { if (hint != null) { delay(800); hint = null } }
     BackHandler(panel != null) { panel = null }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    // D-pad: seek while controls are hidden, and navigate the visible controls normally.
+    LaunchedEffect(Unit) { runCatching { rootFocus.requestFocus() } }
+    LaunchedEffect(controls, panel) {
+        delay(1) // wait for the next composition to attach the focus targets
+        runCatching {
+            when {
+                panel != null -> panelFocus.requestFocus()
+                controls -> playFocus.requestFocus()
+                else -> rootFocus.requestFocus()
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black).focusRequester(rootFocus).focusable()
+        .onKeyEvent { event ->
+            if (event.type != KeyEventType.KeyDown || panel != null) return@onKeyEvent false
+            fun seek(by: Int) {
+                Player.skip(by)
+                hint = Hint(tr("{1} s", if (by > 0) "+$by" else "$by"))
+            }
+            when (event.nativeKeyEvent.keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> if (!controls) { seek(-10); true } else false
+                KeyEvent.KEYCODE_DPAD_RIGHT -> if (!controls) { seek(10); true } else false
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_INFO, KeyEvent.KEYCODE_MENU -> {
+                    if (!controls) { controls = true; touched++; true } else false
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> { Player.togglePause(); touched++; true }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> { if (Player.paused) Player.togglePause(); touched++; true }
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> { if (!Player.paused) Player.togglePause(); touched++; true }
+                KeyEvent.KEYCODE_MEDIA_NEXT -> { Player.next(); true }
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { Player.previous(); true }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { seek(10); true }
+                KeyEvent.KEYCODE_MEDIA_REWIND -> { seek(-10); true }
+                else -> false
+            }
+        }) {
         AndroidView({ context ->
             SurfaceView(context).apply {
                 holder.addCallback(object : SurfaceHolder.Callback {
@@ -128,13 +176,17 @@ fun PlayerScreen(window: Window, audio: AudioManager, leave: () -> Unit) {
                 style = MaterialTheme.typography.titleLarge)
         }
 
-        if (controls && panel == null) Controls({ touched++ }, { panel = it }, leave)
+        if (controls && panel == null) Controls(playFocus, { touched++ }, { panel = it }, leave)
 
         panel?.let { open ->
             Surface(Modifier.align(Alignment.CenterEnd).fillMaxHeight().widthIn(max = 380.dp).fillMaxWidth(0.9f), color = Color(0xF014151A)) {
                 Column(Modifier.safeDrawingPadding()) {
                     PrimaryScrollableTabRow(open.ordinal, containerColor = Color.Transparent, edgePadding = 4.dp) {
-                        Panel.entries.forEach { p -> Tab(p == open, { panel = p }, text = { Text(tr(p.label)) }) }
+                        Panel.entries.forEach { p ->
+                            Tab(p == open, { panel = p },
+                                modifier = (if (p == open) Modifier.focusRequester(panelFocus) else Modifier).tvFocusRing(RoundedCornerShape(8.dp)),
+                                text = { Text(tr(p.label)) })
+                        }
                     }
                     key(open) {
                         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -161,7 +213,9 @@ private enum class Panel(val label: String, val icon: Int) {
 
 @Composable
 private fun IconLabel(icon: Int, label: String, modifier: Modifier = Modifier.widthIn(max = 80.dp), onClick: () -> Unit) {
-    Column(modifier.clip(MaterialTheme.shapes.small).clickable(role = Role.Button, onClick = onClick).widthIn(min = 56.dp).padding(horizontal = 6.dp, vertical = 6.dp),
+    val shape = MaterialTheme.shapes.small
+    Column(modifier.tvFocusRing(shape).clip(shape).clickable(role = Role.Button, onClick = onClick)
+        .widthIn(min = 56.dp).padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
         Icon(painterResource(icon), null)
         Text(label, Modifier.padding(top = 2.dp), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -170,12 +224,13 @@ private fun IconLabel(icon: Int, label: String, modifier: Modifier = Modifier.wi
 
 @Composable
 private fun Pill(label: String, onClick: () -> Unit) {
-    OutlinedButton(onClick, border = BorderStroke(1.dp, Color(0x66FFFFFF)), contentPadding = PaddingValues(horizontal = 14.dp),
+    OutlinedButton(onClick, modifier = Modifier.tvFocusRing(CircleShape), border = BorderStroke(1.dp, Color(0x66FFFFFF)),
+        contentPadding = PaddingValues(horizontal = 14.dp),
         colors = ButtonDefaults.outlinedButtonColors(containerColor = Color(0x33000000), contentColor = Color.White)) { Text(label, maxLines = 1) }
 }
 
 @Composable
-private fun BoxScope.Controls(touch: () -> Unit, open: (Panel) -> Unit, leave: () -> Unit) {
+private fun BoxScope.Controls(playFocus: FocusRequester, touch: () -> Unit, open: (Panel) -> Unit, leave: () -> Unit) {
     val shade = Color(0xCC000000)
     BoxWithConstraints(Modifier.align(Alignment.TopCenter).fillMaxWidth().background(Brush.verticalGradient(listOf(shade, Color(0x99000000), Color.Transparent)))
         .safeDrawingPadding().padding(start = 4.dp, end = 8.dp, top = 4.dp, bottom = 16.dp)) {
@@ -186,7 +241,7 @@ private fun BoxScope.Controls(touch: () -> Unit, open: (Panel) -> Unit, leave: (
         }
         Column {
             Row {
-                IconButton(leave) { Icon(painterResource(R.drawable.ic_back), tr("Close")) }
+                IconButton(leave, modifier = Modifier.tvFocusRing(CircleShape)) { Icon(painterResource(R.drawable.ic_back), tr("Close")) }
                 Column(Modifier.weight(1f).padding(top = 10.dp, end = 12.dp)) {
                     Text(Player.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
                     Player.badge?.let {
@@ -218,7 +273,7 @@ private fun BoxScope.Controls(touch: () -> Unit, open: (Panel) -> Unit, leave: (
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(clock((dragged ?: Player.position.toFloat()).toDouble()))
                 Slider((dragged ?: Player.position.toFloat()).coerceIn(0f, length), { dragged = it; touch(); Player.seek(it.toDouble(), exact = false) },
-                    Modifier.weight(1f).padding(horizontal = 12.dp), valueRange = 0f..length,
+                    Modifier.weight(1f).padding(horizontal = 12.dp).tvFocusRing(), valueRange = 0f..length,
                     onValueChangeFinished = { dragged?.let { Player.seek(it.toDouble()) }; dragged = null })
                 Text(clock(Player.duration))
             }
@@ -226,11 +281,11 @@ private fun BoxScope.Controls(touch: () -> Unit, open: (Panel) -> Unit, leave: (
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f), Arrangement.spacedBy(8.dp, Alignment.End)) { if (wide) { if (Player.chapters > 1) chapters() else back() } }
                 Row(Modifier.padding(horizontal = 12.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
-                    IconButton({ touch(); Player.previous() }) { Icon(painterResource(R.drawable.ic_previous), tr("Previous"), Modifier.size(28.dp)) }
-                    FilledIconButton({ touch(); Player.togglePause() }, Modifier.size(60.dp)) {
+                    IconButton({ touch(); Player.previous() }, modifier = Modifier.tvFocusRing(CircleShape)) { Icon(painterResource(R.drawable.ic_previous), tr("Previous"), Modifier.size(28.dp)) }
+                    FilledIconButton({ touch(); Player.togglePause() }, Modifier.size(60.dp).focusRequester(playFocus).tvFocusRing(CircleShape)) {
                         Icon(painterResource(if (Player.paused) R.drawable.ic_play else R.drawable.ic_pause), if (Player.paused) tr("Play") else tr("Pause"), Modifier.size(34.dp))
                     }
-                    IconButton({ touch(); Player.next() }) { Icon(painterResource(R.drawable.ic_next), tr("Next"), Modifier.size(28.dp)) }
+                    IconButton({ touch(); Player.next() }, modifier = Modifier.tvFocusRing(CircleShape)) { Icon(painterResource(R.drawable.ic_next), tr("Next"), Modifier.size(28.dp)) }
                 }
                 Row(Modifier.weight(1f), Arrangement.spacedBy(8.dp)) { if (wide) { if (Player.chapters > 1) back(); forward() } }
             }
@@ -247,7 +302,8 @@ private fun Head(text: String) = Text(text, Modifier.padding(top = 12.dp, bottom
 
 @Composable
 fun Pick(label: String, chosen: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().selectable(chosen, enabled, role = Role.RadioButton, onClick = onClick).heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().tvFocusRing(RoundedCornerShape(8.dp), focusedFill = Color(0xFF272833))
+        .selectable(chosen, enabled, role = Role.RadioButton, onClick = onClick).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         RadioButton(chosen, null, enabled = enabled)
         Text(label, Modifier.padding(start = 12.dp), color = if (enabled) Color.Unspecified else MaterialTheme.colorScheme.outline)
     }
@@ -255,7 +311,8 @@ fun Pick(label: String, chosen: Boolean, enabled: Boolean = true, onClick: () ->
 
 @Composable
 private fun Toggle(label: String, on: Boolean, enabled: Boolean = true, note: String? = null, set: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().toggleable(on, enabled, role = Role.Switch, onValueChange = set).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().tvFocusRing(RoundedCornerShape(8.dp), focusedFill = Color(0xFF272833))
+        .toggleable(on, enabled, role = Role.Switch, onValueChange = set).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(label)
             if (note != null) Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -268,14 +325,16 @@ private fun Toggle(label: String, on: Boolean, enabled: Boolean = true, note: St
 private fun <T> Chips(options: List<Pair<T, String>>, chosen: T, set: (T) -> Unit) {
     @OptIn(ExperimentalLayoutApi::class)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        options.forEach { (v, label) -> FilterChip(v == chosen, { set(v) }, { Text(label) }) }
+        options.forEach { (v, label) ->
+            FilterChip(v == chosen, { set(v) }, { Text(label) }, modifier = Modifier.tvFocusRing(RoundedCornerShape(8.dp)))
+        }
     }
 }
 
 @Composable
 private fun Level(label: String, value: Float, range: ClosedFloatingPointRange<Float>, show: (Float) -> String, set: (Float) -> Unit) {
     Row(Modifier.fillMaxWidth()) { Text(label, Modifier.weight(1f)); Text(show(value)) }
-    Slider(value, set, valueRange = range)
+    Slider(value, set, modifier = Modifier.tvFocusRing(), valueRange = range)
 }
 
 @Composable
@@ -301,8 +360,8 @@ private fun ColourPanel() {
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(Player::loadLut) }
     Player.lut?.let { Text(it.name.removePrefix("lut-"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
     Row {
-        TextButton({ pick.launch(arrayOf("*/*")) }) { Text(tr("Load .cube or .3dl")) }
-        if (Player.lut != null) TextButton({ Player.loadLut(null) }) { Text(tr("Remove")) }
+        TextButton({ pick.launch(arrayOf("*/*")) }, modifier = Modifier.tvFocusRing()) { Text(tr("Load .cube or .3dl")) }
+        if (Player.lut != null) TextButton({ Player.loadLut(null) }, modifier = Modifier.tvFocusRing()) { Text(tr("Remove")) }
     }
 }
 
@@ -318,7 +377,7 @@ private fun PicturePanel() {
     HorizontalDivider(Modifier.padding(vertical = 8.dp))
     for (name in listOf("brightness", "contrast", "gamma", "saturation", "hue"))
         Level(tr(name.replaceFirstChar { it.uppercase() }), Player.picture[name] ?: 0f, -100f..100f, { "${it.roundToInt()}" }) { Player.setPicture(name, it.roundToInt().toFloat()) }
-    TextButton({ Player.resetPicture() }) { Text(tr("Reset")) }
+    TextButton({ Player.resetPicture() }, modifier = Modifier.tvFocusRing()) { Text(tr("Reset")) }
     Toggle(tr("A/B wipe"), Player.wipe != null, Player.look.shader != null || Player.peak != null,
         tr("Right of the line is without the preset's shader. Drag across the picture to move it.")) { Player.chooseWipe(if (it) 0.5f else null) }
 }
@@ -332,7 +391,7 @@ private fun TracksPanel() {
         Head(name)
         Pick(tr("Off"), list.none { it.selected }) { Player.selectTrack(type, "no") }
         list.forEach { t -> Pick(t.label.ifEmpty { tr("Track {1}", t.id) }, t.selected) { Player.selectTrack(type, t.id) } }
-        TextButton({ adding = type; pick.launch(arrayOf("*/*")) }) { Text(tr("Add from a file")) }
+        TextButton({ adding = type; pick.launch(arrayOf("*/*")) }, modifier = Modifier.tvFocusRing()) { Text(tr("Add from a file")) }
         if (type == "audio") { AudioDelay(); AudioPassThrough() }
         else Level(tr("Delay"), Player.sync["sub-delay"]!!, -5f..5f, { tr("{1} s", "%.2f".format(it)) }) { Player.setSync("sub-delay", (it * 20).roundToInt() / 20f) }
     }
@@ -352,9 +411,11 @@ private fun AudioDelay() {
     @OptIn(ExperimentalLayoutApi::class)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         listOf(-10, -1, 1, 10).forEach { by ->
-            AssistChip({ centre = (centre + by).coerceIn(-MAX_DELAY, MAX_DELAY); Player.setAudioDelay(delay + by) }, { Text(tr("{1} s", "%+d".format(by))) })
+            AssistChip({ centre = (centre + by).coerceIn(-MAX_DELAY, MAX_DELAY); Player.setAudioDelay(delay + by) },
+                { Text(tr("{1} s", "%+d".format(by))) }, modifier = Modifier.tvFocusRing(RoundedCornerShape(8.dp)))
         }
-        AssistChip({ centre = 0f; Player.setAudioDelay(0f) }, { Text(tr("Reset")) }, enabled = delay != 0f)
+        AssistChip({ centre = 0f; Player.setAudioDelay(0f) }, { Text(tr("Reset")) },
+            modifier = Modifier.tvFocusRing(RoundedCornerShape(8.dp)), enabled = delay != 0f)
     }
 }
 
@@ -369,7 +430,8 @@ private fun AudioPassThrough() {
     FlowRow(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         SpdifCodec.entries.forEach { codec ->
             val on = codec in Player.audioCodecs
-            FilterChip(on, { Player.chooseAudioCodec(codec, !on) }, { Text(tr(codec.label)) })
+            FilterChip(on, { Player.chooseAudioCodec(codec, !on) }, { Text(tr(codec.label)) },
+                modifier = Modifier.tvFocusRing(RoundedCornerShape(8.dp)))
         }
     }
     Text(tr("Optical carries AC-3, E-AC-3 and DTS only. DTS-HD and TrueHD need HDMI."), Modifier.padding(top = 4.dp),
@@ -396,12 +458,16 @@ private fun MorePanel() {
         OutlinedTextField(goTo, { goTo = it; wrong = false }, Modifier.weight(1f), singleLine = true, isError = wrong,
             label = { Text(tr("Go to time or frame")) }, placeholder = { Text(tr("{1} or {2}", "1:02:03", "1440")) },
             keyboardActions = KeyboardActions { go() })
-        TextButton(go) { Text(tr("Go")) }
+        TextButton(go, modifier = Modifier.tvFocusRing()) { Text(tr("Go")) }
     }
-    TextButton({ Player.abRepeat() }) { Text(tr("A-B repeat: set A, set B, off")) }
-    TextButton({ Player.toggleStats() }) { Text(tr("Playback statistics")) }
+    TextButton({ Player.abRepeat() }, modifier = Modifier.tvFocusRing()) { Text(tr("A-B repeat: set A, set B, off")) }
+    TextButton({ Player.toggleStats() }, modifier = Modifier.tvFocusRing()) { Text(tr("Playback statistics")) }
+    Toggle(tr("Hardware decoding"), Player.hardware,
+        note = tr("Uses the TV's MediaCodec decoder. mpv copies the frames for HDR and Dolby Vision colour processing.")) { Player.chooseHardware(it) }
     Toggle(tr("Vulkan renderer"), Player.vulkan, note = tr("Turn off if the picture is black or broken. HDR looks best with it, and pass-through needs it.")) { Player.chooseVulkan(it) }
-    LanguageButton()
+    Text(tr("Display reports: {1}", Player.displayCapabilities()), Modifier.padding(top = 8.dp),
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    LanguageButton(Modifier.tvFocusRing())
     Head(tr("About this file"))
     val info by produceState(emptyList<Pair<String, String>>()) { while (true) { value = Player.info(); delay(1000) } }
     info.forEach { (k, v) ->

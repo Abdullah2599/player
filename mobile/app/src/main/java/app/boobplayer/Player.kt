@@ -96,6 +96,7 @@ object Player {
     var passthrough by mutableStateOf(false); private set
     var audioPassthrough by mutableStateOf(false); private set // sends the chosen codecs untouched
     var audioCodecs by mutableStateOf(SpdifCodec.DEFAULT); private set
+    var hardware by mutableStateOf(true); private set // MediaCodec hardware decoding; mpv copies frames for its colour path
     var vulkan by mutableStateOf(true); private set
     var proxy by mutableStateOf(Proxy.K1); private set
     var repeat by mutableStateOf(Repeat.OFF); private set
@@ -110,11 +111,19 @@ object Player {
     private var loading = 0 // so that a slow DCP cannot replace what was opened after it
     private var savedAt = 0.0
 
-    val displayIsHdr: Boolean by lazy {
+    val displayHdrTypes: List<Int> by lazy {
         val display = app.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
         @Suppress("DEPRECATION")
-        display?.hdrCapabilities?.supportedHdrTypes?.any { it == Display.HdrCapabilities.HDR_TYPE_HDR10 } == true
+        (display?.hdrCapabilities?.supportedHdrTypes ?: intArrayOf()).toList()
     }
+
+    val displayIsHdr: Boolean get() = displayHdrTypes.any {
+        it == Display.HdrCapabilities.HDR_TYPE_HDR10 || it == Display.HdrCapabilities.HDR_TYPE_HLG ||
+            it == Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION
+    }
+
+    /** True when the TV/display reports Dolby Vision in its EDID/HDR capabilities. */
+    val displayIsDolbyVision: Boolean get() = Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION in displayHdrTypes
 
     fun start(application: Application) {
         if (::app.isInitialized) return
@@ -122,8 +131,10 @@ object Player {
         Lang.start()
         history = History(File(app.filesDir, "history.json"))
         vulkan = prefs.getBoolean("vulkan", true)
+        hardware = prefs.getBoolean("hardware-decoding", true)
         proxy = if (prefs.getInt("proxy", 0) > 0) Proxy.K15 else Proxy.K1
-        passthrough = prefs.getBoolean("passthrough", false) && displayIsHdr
+        // On an HDR TV, signal the source's HDR whenever possible instead of tone-mapping it to SDR.
+        passthrough = (if (prefs.contains("passthrough")) prefs.getBoolean("passthrough", false) else displayIsHdr) && displayIsHdr
         audioPassthrough = prefs.getBoolean("audio-passthrough", false)
         audioCodecs = if (prefs.contains("audio-passthrough-codecs")) SpdifCodec.parse(prefs.getString("audio-passthrough-codecs", null)) else SpdifCodec.DEFAULT
         if (audioPassthrough && audioCodecs.isEmpty()) audioCodecs = SpdifCodec.DEFAULT
@@ -148,8 +159,10 @@ object Player {
             // "fast" measures HDR brightness a frame late, which gives a paused picture the wrong colours after a jump
             "allow-delayed-peak-detect" to "no",
             "gpu-context" to if (vulkan) "androidvk,android" else "android",
-            // Frames are copied out so that shaders, 10 bits and our RPU reading all work on them
-            "hwdec" to "mediacodec-copy", "hwdec-codecs" to "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1",
+            // MediaCodec is the hardware decoder on the RTD2851. The copy path hands frames to mpv so
+            // that shaders, 10-bit colour and its Dolby Vision RPU handling still work on the TV.
+            "hwdec" to if (hardware) "mediacodec-copy" else "no",
+            "hwdec-codecs" to "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1",
             // audiotrack must stay first: it is the only AO that can send IEC 61937 pass-through (OpenSL ES cannot)
             "ao" to "audiotrack,opensles", "audio-set-media-role" to "yes", "audio-spdif" to audioSpdif,
             "demuxer-max-bytes" to "64MiB", "demuxer-max-back-bytes" to "32MiB",
@@ -201,7 +214,7 @@ object Player {
         aspect = if (d?.unsqueeze == true) "1.43" else "no"
         // The proxy: JPEG 2000 stores halvings of the picture, so the big ones are simply not decoded
         dcpWidth = width; setProxy()
-        Mpv.set("hwdec", if (d != null) "no" else "mediacodec-copy")
+        Mpv.set("hwdec", if (d != null || !hardware) "no" else "mediacodec-copy")
         // A DCP too heavy for the phone skips pictures to stay with the sound
         Mpv.set("framedrop", if (d != null) "decoder+vo" else "vo")
         Mpv.set("container-fps-override", (d?.reels?.first()?.fps ?: 0.0).toString()) // mpv skips none without a frame rate, and a list of reels has none
@@ -391,7 +404,7 @@ object Player {
     }
 
     fun screenshot() {
-        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "BOOB Player")
+        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Cinema Player")
         dir.mkdirs()
         val file = File(dir, SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.ROOT).format(Date()) + ".png")
         thread { // writing a PNG takes a moment
@@ -399,7 +412,7 @@ object Player {
             if (Mpv.cmd("screenshot-to-file", file.path, "subtitles") && file.isFile) {
                 MediaScannerConnection.scanFile(app, arrayOf(file.path), null, null)
                 val size = BitmapFactory.Options().apply { inJustDecodeBounds = true }.also { BitmapFactory.decodeFile(file.path, it) }
-                message = tr("Saved {1} x {2} to {3}", size.outWidth, size.outHeight, "Pictures/BOOB Player")
+                message = tr("Saved {1} x {2} to {3}", size.outWidth, size.outHeight, "Pictures/Cinema Player")
             } else message = tr("The screenshot could not be saved")
         }
     }
@@ -473,6 +486,25 @@ object Player {
         if (hasSurface) dropVideo() // first, as mpv acts on a new gpu-context at once
         Mpv.set("gpu-context", if (on) "androidvk,android" else "android")
         if (hasSurface) { Mpv.set("vo", "null"); Mpv.set("vo", "gpu-next"); restoreVideo() }
+    }
+
+    fun chooseHardware(on: Boolean) {
+        hardware = on
+        prefs.edit().putBoolean("hardware-decoding", on).apply()
+        if (dcp != null) return // DCP uses its own software JPEG 2000 path
+        if (hasSurface) dropVideo()
+        Mpv.set("hwdec", if (on) "mediacodec-copy" else "no")
+        if (hasSurface) restoreVideo()
+    }
+
+    /** A short, device-derived description for the TV information panel. */
+    fun displayCapabilities(): String {
+        val names = buildList {
+            if (Display.HdrCapabilities.HDR_TYPE_HDR10 in displayHdrTypes) add("HDR10")
+            if (Display.HdrCapabilities.HDR_TYPE_HLG in displayHdrTypes) add("HLG")
+            if (Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION in displayHdrTypes) add("Dolby Vision")
+        }
+        return if (names.isEmpty()) tr("SDR") else names.joinToString(", ")
     }
 
     fun loadLut(uri: Uri?) {

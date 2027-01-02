@@ -1,16 +1,19 @@
 package app.boobplayer
 
-import android.os.Environment
-import android.os.storage.StorageManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -34,33 +37,37 @@ fun PermissionScreen(ask: () -> Unit) {
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.Center) {
         Text(tr("Allow access to your files"), style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(8.dp))
-        Text(tr("BOOB Player plays files straight from your storage. A DCP is a whole folder, so it needs access to all files. It has no internet access."),
+        Text(tr("Cinema Player plays files straight from your storage. A DCP is a whole folder, so it needs access to all files. It has no internet access."),
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(24.dp))
-        Button(ask) { Text(tr("Open settings")) }
+        Button(ask, modifier = Modifier.tvFocusRing()) { Text(tr("Open settings")) }
     }
 }
 
 @Composable
 fun BrowserScreen(path: String?, go: (String?) -> Unit) {
     val context = LocalContext.current
-    val roots = remember {
-        val volumes = if (android.os.Build.VERSION.SDK_INT >= 30)
-            context.getSystemService(StorageManager::class.java).storageVolumes.mapNotNull { v -> v.directory?.let { it to v.getDescription(context) } }
-        else emptyList()
-        volumes.ifEmpty { listOf(Environment.getExternalStorageDirectory() to tr("Internal storage")) }
-    }
+    var roots by remember { mutableStateOf(storageRoots(context)) }
     val folder = path?.let(::File)
     var entries by remember { mutableStateOf<List<Entry>?>(null) }
     var recent by remember { mutableStateOf(emptyList<Watched>()) }
-    LaunchedEffect(path) {
+    val firstFocus = remember(path) { FocusRequester() }
+    var gaveFocus by remember(path) { mutableStateOf(false) }
+    LaunchedEffect(path, folder) {
         entries = null
         withContext(Dispatchers.IO) {
             if (folder != null) entries = list(folder)
             else recent = Player.history.all().filter { File(it.path).exists() }
         }
     }
-    val up = { go(if (roots.any { it.first == folder }) null else folder?.parent) }
+    LaunchedEffect(path, entries, recent, roots) {
+        val ready = if (folder == null) roots.isNotEmpty() else entries != null
+        if (!gaveFocus && ready) {
+            runCatching { firstFocus.requestFocus() }
+            gaveFocus = true
+        }
+    }
+    val up = { go(if (roots.any { it.directory == folder }) null else folder?.parent) }
     BackHandler(path != null) { up() }
 
     fun open(file: File, around: List<Entry> = file.parentFile?.let(::list).orEmpty()) {
@@ -72,17 +79,23 @@ fun BrowserScreen(path: String?, go: (String?) -> Unit) {
     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (path != null) IconButton(up) { Icon(painterResource(R.drawable.ic_back), tr("Back")) } else Spacer(Modifier.width(12.dp))
-            Text(roots.firstOrNull { it.first == folder }?.second ?: folder?.name ?: "BOOB Player", Modifier.weight(1f),
+            Text(roots.firstOrNull { it.directory == folder }?.name ?: folder?.name ?: "Cinema Player", Modifier.weight(1f),
                 style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (path == null) LanguageButton()
+            if (path == null) {
+                TextButton({ roots = storageRoots(context) }, modifier = Modifier.tvFocusRing()) { Text(tr("Refresh")) }
+                LanguageButton(Modifier.tvFocusRing())
+            }
         }
         LazyColumn(Modifier.weight(1f)) {
             if (path == null) {
-                items(roots) { (dir, name) -> Line(R.drawable.ic_folder, name, dir.path) { go(dir.path) } }
+                itemsIndexed(roots) { i, root ->
+                    Line(R.drawable.ic_folder, root.name, root.directory.path,
+                        if (i == 0) Modifier.focusRequester(firstFocus) else Modifier) { go(root.directory.path) }
+                }
                 if (recent.isNotEmpty()) item {
                     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(tr("Recent"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        TextButton({ Player.history.clear(); recent = emptyList() }) { Text(tr("Clear")) }
+                        TextButton({ Player.history.clear(); recent = emptyList() }, modifier = Modifier.tvFocusRing()) { Text(tr("Clear")) }
                     }
                 }
                 items(recent) { w ->
@@ -98,8 +111,9 @@ fun BrowserScreen(path: String?, go: (String?) -> Unit) {
                     Text(tr("If this is a DCP, its ASSETMAP file is missing from this folder, so it can't play as one. Copy the whole package again."),
                         Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                items(shown.orEmpty(), key = { it.file.path }) { e ->
-                    Line(if (e.plays) R.drawable.ic_film else R.drawable.ic_folder, e.file.name, if (e.dcp != null) "DCP" else null) {
+                itemsIndexed(shown.orEmpty(), key = { _, e -> e.file.path }) { i, e ->
+                    Line(if (e.plays) R.drawable.ic_film else R.drawable.ic_folder, e.file.name, if (e.dcp != null) "DCP" else null,
+                        if (i == 0) Modifier.focusRequester(firstFocus) else Modifier) {
                         if (e.plays) open(e.target, shown.orEmpty()) else go(e.file.path)
                     }
                 }
@@ -110,8 +124,9 @@ fun BrowserScreen(path: String?, go: (String?) -> Unit) {
 }
 
 @Composable
-private fun Line(icon: Int, title: String, detail: String?, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun Line(icon: Int, title: String, detail: String?, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Row(modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp).tvFocusRing(RoundedCornerShape(10.dp), focusedFill = Color(0xFF272833))
+        .clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(painterResource(icon), null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.width(16.dp))
         Column {

@@ -36,7 +36,7 @@ fun parseLanguage(json: String): Map<String, String> {
 class Language(val file: String, val name: String, val error: String? = null)
 
 object Lang {
-    const val PLACE = "BOOB Player/Languages"
+    const val PLACE = "Cinema Player/Languages"
     private val folder by lazy { File(Environment.getExternalStorageDirectory(), PLACE) }
     private val prefs by lazy { Player.app.getSharedPreferences("settings", Context.MODE_PRIVATE) }
 
@@ -95,9 +95,9 @@ object Lang {
 }
 
 @Composable
-fun LanguageButton() {
+fun LanguageButton(modifier: Modifier = Modifier) {
     var open by remember { mutableStateOf(false) }
-    TextButton({ open = true }) {
+    TextButton({ open = true }, modifier = modifier) {
         Icon(painterResource(R.drawable.ic_language), null, Modifier.size(20.dp))
         Text(tr("Language"), Modifier.padding(start = 8.dp), maxLines = 1)
     }

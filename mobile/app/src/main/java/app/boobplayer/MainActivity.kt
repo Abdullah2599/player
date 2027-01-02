@@ -83,6 +83,7 @@ class MainActivity : ComponentActivity() {
                                 else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                             }
                             LaunchedEffect(Player.passthrough) {
+                                @Suppress("DEPRECATION")
                                 window.colorMode = if (Player.passthrough) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
                             }
                             PlayerScreen(window, audio, ::leave)

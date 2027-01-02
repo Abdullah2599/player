@@ -12,8 +12,8 @@ android {
         applicationId = "app.boobplayer"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.4"
+        versionCode = 5
+        versionName = "0.5"
     }
 
     // One APK per ABI: phones and 64-bit TVs (arm64), 32-bit ARM TVs (armeabi-v7a), emulator (x86_64).
